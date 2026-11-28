@@ -21,7 +21,7 @@ import {
   updateAudioProfileStatus
 } from "./audio-profiles.js";
 import { subscribeRealtime, reconnectRealtime, realtimeConnected } from "./shared-realtime.js";
-import { tuneOpusSdp } from "./call-sdp-tuning.js";
+import { tuneOpusSdp, stripSdpCandidates } from "./call-sdp-tuning.js";
 import { createIceCandidateBatcher } from "./call-signal-batcher.js";
 import { computeCallPollingIntervals } from "./call-polling-policy.js";
 import {
@@ -624,23 +624,55 @@ async function executeStartCall(chat, { invitedUserIds = null } = {}) {
   elements.callStartButton.disabled = true;
   activeProfileSessionId = callProfiler.start("outgoing", { kind: chat.kind === "group" ? "group" : "direct" });
   const profileSessionId = activeProfileSessionId;
+  const isDirectCall = chat.kind !== "group";
+  let acquiredMic = null;
+  let createdCall = null;
   try {
     // Fetch short-lived TURN credentials while the user grants microphone
-    // access and the room is being created. These independent network waits
-    // must not add up sequentially on slow cellular connections.
+    // access and (for direct calls) while POST /calls creates the room in parallel.
+    // On iOS/Safari CoreAudio takes ~1000 ms; overlapping it with POST /calls cuts
+    // a full second off time-to-ring.
     void prefetchIceServers();
     logCallEvent("запрос микрофона");
     callProfiler.mark("mic_start", profileSessionId);
-    localStream = await requestMicrophone();
-    callProfiler.mark("mic_ready", profileSessionId);
-    logCallEvent("микрофон доступен");
+    const micPromise = requestMicrophone().then((stream) => {
+      acquiredMic = stream;
+      callProfiler.mark("mic_ready", profileSessionId);
+      logCallEvent("микрофон доступен");
+      return stream;
+    });
     const init = Array.isArray(invitedUserIds) && invitedUserIds.length > 0
       ? { method: "POST", body: JSON.stringify({ invitedUserIds }) }
       : { method: "POST" };
-    callProfiler.mark("call_create_start", profileSessionId);
-    const result = await api(`/api/v1/chats/${encodeURIComponent(chat.conversationId)}/calls`, init);
-    callProfiler.mark("call_create_done", profileSessionId);
-    currentCall = result.call;
+
+    if (isDirectCall) {
+      callProfiler.mark("call_create_start", profileSessionId);
+      const createPromise = api(`/api/v1/chats/${encodeURIComponent(chat.conversationId)}/calls`, init).then((res) => {
+        callProfiler.mark("call_create_done", profileSessionId);
+        createdCall = res.call;
+        return res;
+      });
+      const [micResult, createResult] = await Promise.allSettled([micPromise, createPromise]);
+      if (micResult.status === "rejected") {
+        if (createdCall?.conversationId && createdCall?.callId) {
+          void deliverCallTermination(`/api/v1/chats/${encodeURIComponent(createdCall.conversationId)}/calls/${encodeURIComponent(createdCall.callId)}/end`);
+        }
+        throw micResult.reason;
+      }
+      if (createResult.status === "rejected") {
+        acquiredMic?.getTracks().forEach((track) => track.stop());
+        throw createResult.reason;
+      }
+      localStream = micResult.value;
+      currentCall = createResult.value.call;
+    } else {
+      localStream = await micPromise;
+      callProfiler.mark("call_create_start", profileSessionId);
+      const result = await api(`/api/v1/chats/${encodeURIComponent(chat.conversationId)}/calls`, init);
+      callProfiler.mark("call_create_done", profileSessionId);
+      currentCall = result.call;
+    }
+
     offerStarted = false;
     recoveryPending = false;
     if (isGroupCall(currentCall)) {
@@ -775,11 +807,7 @@ async function answerCall() {
   let serverAccepted = false;
   let answerFlowFailed = false;
   try {
-    // Run microphone acquisition, TURN/ICE credential resolution, and POST /answer
-    // concurrently, and do NOT block WebRTC SDP/ICE/DTLS on slow iOS CoreAudio
-    // microphone switching (which takes ~1000 ms). As soon as POST /answer returns
-    // with the caller's pre-offer + ICE candidates, start SDP answer + ICE + DTLS
-    // immediately and attach the real microphone track via replaceTrack once ready.
+    // Launch microphone capture immediately at +0 ms; WebRTC NEVER waits for it.
     logCallEvent("запрос микрофона");
     callProfiler.mark("mic_start", profileSessionId);
     const micPromise = requestMicrophone().then((stream) => {
@@ -788,6 +816,167 @@ async function answerCall() {
       logCallEvent("микрофон доступен");
       return stream;
     });
+
+    // If a pre-answer is mid-flight during ringing, give it a brief cap (250 ms)
+    // so we can send SDP answer + pre-gathered TURN candidates inside ONE POST /answer.
+    if (prewarmedIncoming?.callId === answeringCallId && prewarmedIncoming.preparePromise) {
+      await Promise.race([
+        prewarmedIncoming.preparePromise.catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 250))
+      ]);
+      if (currentCall?.callId !== answeringCallId) {
+        answerFlowFailed = true;
+        void micPromise.then((stream) => stream.getTracks().forEach((t) => t.stop())).catch(() => {});
+        return;
+      }
+    }
+
+    const readyPrewarm = prewarmedIncoming?.callId === answeringCallId &&
+      prewarmedIncoming.pc &&
+      prewarmedIncoming.localAnswerPayload &&
+      prewarmedIncoming.pc.signalingState === "stable"
+      ? prewarmedIncoming
+      : null;
+
+    if (readyPrewarm) {
+      // SINGLE-FLIGHT FAST PATH:
+      // 1. Promote pre-warmed PeerConnection immediately at +0 ms.
+      // 2. Inject Caller's buffered ICE/TURN candidates immediately (ICE starts at +1 ms!).
+      // 3. Send SDP answer + pre-gathered local host/srflx/TURN candidates inside ONE POST /answer.
+      prewarmedIncoming = null;
+      readyPrewarm.promoted = true;
+      const pc = readyPrewarm.pc;
+      peerConnection = pc;
+      remoteNegotiationId = readyPrewarm.negotiationId;
+      relayCandidateSeen = readyPrewarm.relayCandidateSeen;
+      setCallRouteAvailability(readyPrewarm.iceServers);
+      callProfiler.mark("pc_create_start", profileSessionId);
+      callProfiler.mark("pc_created", profileSessionId);
+      if (readyPrewarm.firstLocalIceType) {
+        callProfiler.mark("first_local_ice", profileSessionId, { meta: readyPrewarm.firstLocalIceType });
+        callProfiler.setMeta({ firstLocalIceType: readyPrewarm.firstLocalIceType }, profileSessionId);
+      }
+      bindPeerConnectionListeners(pc, readyPrewarm.discoveredCandidateTypes, profileSessionId);
+
+      // Attach held remote stream inside the Answer click gesture so Safari never blocks playback.
+      if (readyPrewarm.remoteStream) {
+        callProfiler.mark("remote_track", profileSessionId);
+        elements.callRemoteAudio.srcObject = readyPrewarm.remoteStream;
+        applyJitterBufferTarget(readyPrewarm.remoteReceiver, jitterController.targetMs);
+        void Promise.resolve().then(() => elements.callRemoteAudio.play()).then(() => {
+          if (peerConnection !== pc) return;
+          remotePlaybackBlocked = false;
+          if (!recoveryPending) elements.callResumeButton.hidden = true;
+        }).catch(() => {
+          if (peerConnection !== pc) return;
+          remotePlaybackBlocked = true;
+          logCallEvent("воспроизведение заблокировано", "нужно нажать включить звук");
+          elements.callResumeButton.hidden = false;
+          elements.callResumeButton.textContent = "Включить звук";
+          setCallStatus("Соединение есть, но Safari заблокировал воспроизведение. Нажмите «Включить звук».");
+        });
+      }
+
+      if (readyPrewarm.remoteOfferSignal?.sequence) {
+        processedSignalSequences.add(readyPrewarm.remoteOfferSignal.sequence);
+        signalPollCursor = Math.max(signalPollCursor, Number(readyPrewarm.remoteOfferSignal.sequence) || 0);
+      }
+      for (const iceSig of readyPrewarm.remoteIceSignals) {
+        if (iceSig?.sequence) {
+          processedSignalSequences.add(iceSig.sequence);
+          signalPollCursor = Math.max(signalPollCursor, Number(iceSig.sequence) || 0);
+        }
+        if (iceSig?.payload) {
+          callProfiler.mark("first_remote_ice", profileSessionId);
+          remoteCandidates.push(iceSig.payload);
+        }
+      }
+      callProfiler.mark("offer_received", profileSessionId);
+      callProfiler.mark("offer_remote_set", profileSessionId);
+      callProfiler.mark("answer_create_start", profileSessionId);
+      callProfiler.mark("answer_local_set", profileSessionId);
+
+      // Kick off remote ICE injection immediately so connectivity checks overlap POST /answer!
+      void flushRemoteCandidates();
+
+      const bundledSignals = [
+        { kind: "answer", payload: readyPrewarm.localAnswerPayload },
+        ...readyPrewarm.localIcePayloads.slice(0, 30).map((payload) => ({ kind: "ice", payload }))
+      ];
+      readyPrewarm.localIcePayloads = [];
+
+      // Wire deferred mic attachment in parallel.
+      if (acquiredMic) {
+        localStream = acquiredMic;
+        void attachLocalStreamToPeerConnection(pc, acquiredMic, profileSessionId);
+      }
+      void micPromise.then((stream) => {
+        if (answerFlowFailed || currentCall?.callId !== answeringCallId) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        if (localStream !== stream) localStream = stream;
+        const attachJob = signalProcessingQueue.then(async () => {
+          if (answerFlowFailed || currentCall?.callId !== answeringCallId || !peerConnection) return;
+          await attachLocalStreamToPeerConnection(peerConnection, stream, profileSessionId);
+        });
+        signalProcessingQueue = attachJob.then(() => {}, () => {});
+      }).catch((micError) => {
+        if (answerFlowFailed || currentCall?.callId !== answeringCallId) return;
+        answerFlowFailed = true;
+        callProfiler.setMeta({ status: "failed" }, profileSessionId);
+        if (serverAccepted) void deliverCallTermination(endEndpoint);
+        answeredLocally = false;
+        cleanupPeerConnection();
+        stopLocalStream();
+        elements.callAnswerButton.hidden = false;
+        elements.callDeclineButton.hidden = false;
+        setCallStatus(`Не удалось ответить: ${friendlyMediaError(micError)}`);
+        announce(`Не удалось ответить: ${friendlyMediaError(micError)}`);
+      });
+
+      callProfiler.mark("answer_http_start", profileSessionId);
+      callProfiler.mark("answer_send_start", profileSessionId);
+      const serverResponse = await api(answerEndpoint, {
+        method: "POST",
+        body: JSON.stringify({ signals: bundledSignals }),
+        signal: ensureCallAbortSignal()
+      });
+      serverAccepted = true;
+      callProfiler.mark("answer_http_done", profileSessionId);
+      callProfiler.mark("answer_sent", profileSessionId);
+
+      if (currentCall?.callId !== answeringCallId || answerFlowFailed) {
+        if (acquiredMic) acquiredMic.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      logCallEvent("звонок принят");
+      logCallEvent("SDP ответ", "отправлен");
+      clearCallNotifications(answeringCallId);
+      playCallCue("answered");
+      currentCall = serverResponse.call;
+      recoveryPending = false;
+      showConnectedControls("Соединяем звонок…");
+
+      // Process any extra caller ICE candidates that arrived after call.preoffer.
+      const extraSignals = Array.isArray(serverResponse.signals) ? serverResponse.signals : [];
+      for (const signal of extraSignals) {
+        if (currentCall?.callId !== answeringCallId || recoveryPending || answerFlowFailed) break;
+        if (processedSignalSequences.has(signal.sequence)) continue;
+        const processed = await enqueueSignal(signal);
+        if (processed) {
+          signalPollCursor = Math.max(signalPollCursor, Number(signal.sequence) || 0);
+        }
+      }
+      // Flush any late local ICE candidates gathered while POST /answer was in flight.
+      void iceBatcher.flushNow();
+      syncCallPollingCadence({ immediateSignals: false, immediateState: false });
+      announce(`Вы ответили ${currentCall.peer.displayName}. Режим звука: ${getSelectedAudioProfile().label}.`);
+      return;
+    }
+
+    // FALLBACK PATH (e.g. user tapped Answer before caller's pre-offer arrived):
     const icePromise = getIceServers().catch(() => lastIceServers ?? FALLBACK_ICE_SERVERS);
     const sendAnswerRequest = async () => {
       callProfiler.mark("answer_http_start", profileSessionId);
@@ -1292,6 +1481,14 @@ async function handleCallEvent(event) {
     return;
   }
 
+  if (event.type === "call.preoffer") {
+    if (isGroupCall(currentCall) || currentCall.direction !== "incoming" || currentCall.status !== "ringing") {
+      return;
+    }
+    handleIncomingPreOfferEvent(event);
+    return;
+  }
+
   if (event.type === "call.answered") {
     if (isGroupCall(currentCall)) return;
     if (currentCall.status === "accepted") return;
@@ -1312,6 +1509,19 @@ async function handleCallEvent(event) {
       } else {
         showConnectedControls("Ответ получен. Соединяю звук…");
         await beginOfferIfNeeded();
+        // Single-flight fast path: if callee bundled SDP answer + pre-gathered
+        // ICE/TURN candidates into POST /answer, process them immediately at +0 ms!
+        if (Array.isArray(event.signals) && event.signals.length > 0) {
+          for (const signal of event.signals) {
+            if (!currentCall || currentCall.callId !== event.callId || recoveryPending) break;
+            if (signal && typeof signal === "object") {
+              const processed = await enqueueSignal(signal);
+              if (processed) {
+                signalPollCursor = Math.max(signalPollCursor, Number(signal.sequence) || 0);
+              }
+            }
+          }
+        }
       }
     } else if (!answeredLocally) {
       finishCall("На звонок ответили на другом устройстве.");
@@ -1498,25 +1708,278 @@ async function ensurePeerConnection(options = {}) {
   }
 }
 
+function createPrewarmedIncomingRecord(callId, pc = null, policy = null, iceServers = null) {
+  return {
+    callId,
+    pc,
+    policy,
+    iceServers,
+    promoted: false,
+    disposed: false,
+    prepareStarted: false,
+    preparePromise: null,
+    negotiationId: null,
+    remoteOfferSignal: null,
+    remoteIceSignals: [],
+    localAnswerPayload: null,
+    localIcePayloads: [],
+    discoveredCandidateTypes: new Set(),
+    relayCandidateSeen: false,
+    firstLocalIceType: null,
+    remoteStream: null,
+    remoteReceiver: null
+  };
+}
+
+function attachPrewarmListeners(record) {
+  const pc = record?.pc;
+  if (!pc) return;
+  pc.addEventListener("icecandidate", (event) => {
+    if (record.promoted || record.disposed || prewarmedIncoming !== record) return;
+    const candidate = event.candidate;
+    if (!candidate) return;
+    const candidateType = /\btyp (host|srflx|prflx|relay)\b/.exec(candidate.candidate)?.[1] ?? "неизвестно";
+    if (candidateType === "relay") record.relayCandidateSeen = true;
+    if (!record.firstLocalIceType) record.firstLocalIceType = candidateType;
+    record.discoveredCandidateTypes.add(candidateType);
+    const payload = {
+      candidate: candidate.candidate,
+      sdpMid: candidate.sdpMid,
+      sdpMLineIndex: candidate.sdpMLineIndex,
+      usernameFragment: candidate.usernameFragment ?? null,
+      negotiationId: record.negotiationId
+    };
+    if (record.localIcePayloads.length < 30) {
+      record.localIcePayloads.push(payload);
+    } else if (candidateType === "relay") {
+      // Never drop a TURN relay candidate if host/srflx candidates filled the buffer.
+      const replaceIndex = record.localIcePayloads.findIndex(
+        (item) => !/\btyp relay\b/.test(item?.candidate ?? "")
+      );
+      if (replaceIndex >= 0) {
+        record.localIcePayloads[replaceIndex] = payload;
+      }
+    }
+  });
+  pc.addEventListener("track", (event) => {
+    if (record.promoted || record.disposed || prewarmedIncoming !== record) return;
+    // Hold remote track purely in RAM until the callee explicitly taps "Ответить".
+    record.remoteStream = event.streams[0] ?? new MediaStream([event.track]);
+    record.remoteReceiver = event.receiver ?? null;
+  });
+}
+
 function disposePrewarmedIncoming() {
   if (!prewarmedIncoming) return;
-  try { prewarmedIncoming.pc.close(); } catch {}
+  prewarmedIncoming.disposed = true;
+  if (prewarmedIncoming.pc && !prewarmedIncoming.promoted) {
+    try { prewarmedIncoming.pc.close(); } catch {}
+  }
   prewarmedIncoming = null;
 }
 
 function prewarmIncomingPeerConnection(call) {
   if (!call || isGroupCall(call) || call.direction !== "incoming" || call.status !== "ringing") return;
   if (!currentCall || currentCall.callId !== call.callId || peerConnection || peerConnectionPromise) return;
-  if (prewarmedIncoming?.callId === call.callId) return;
+  if (prewarmedIncoming?.callId === call.callId && prewarmedIncoming.pc) return;
   if (!lastIceServers?.length || typeof RTCPeerConnection === "undefined") return;
-  disposePrewarmedIncoming();
+  const existing = prewarmedIncoming?.callId === call.callId ? prewarmedIncoming : null;
+  if (!existing) disposePrewarmedIncoming();
   try {
-    const policy = callIcePolicy(lastIceServers, isTemporaryTurnOnly());
-    const pc = createPeerConnectionWithRoutePool(lastIceServers);
-    prewarmedIncoming = { callId: call.callId, pc, policy };
+    const iceServers = lastIceServers;
+    const policy = callIcePolicy(iceServers, isTemporaryTurnOnly());
+    const pc = createPeerConnectionWithRoutePool(iceServers);
+    if (existing) {
+      existing.pc = pc;
+      existing.policy = policy;
+      existing.iceServers = iceServers;
+      attachPrewarmListeners(existing);
+    } else {
+      const record = createPrewarmedIncomingRecord(call.callId, pc, policy, iceServers);
+      attachPrewarmListeners(record);
+      prewarmedIncoming = record;
+    }
   } catch {
-    prewarmedIncoming = null;
+    if (!existing) prewarmedIncoming = null;
   }
+}
+
+function prepareIncomingPreAnswer(record, offerSignal) {
+  if (!record || record.disposed || record.promoted || record.prepareStarted) return;
+  if (!offerSignal?.payload?.sdp || typeof RTCPeerConnection === "undefined") return;
+  record.prepareStarted = true;
+  record.negotiationId = offerSignal.payload.negotiationId ?? null;
+  record.preparePromise = (async () => {
+    try {
+      if (!record.pc) {
+        const iceServers = lastIceServers?.length ? lastIceServers : await getIceServers();
+        if (
+          record.disposed || record.promoted || prewarmedIncoming !== record ||
+          !currentCall || currentCall.callId !== record.callId || currentCall.status !== "ringing"
+        ) {
+          return;
+        }
+        const policy = callIcePolicy(iceServers, isTemporaryTurnOnly());
+        record.iceServers = iceServers;
+        record.policy = policy;
+        record.pc = createPeerConnectionWithRoutePool(iceServers);
+        attachPrewarmListeners(record);
+      }
+      // Privacy & zero-leak invariant: strip all remote ICE candidates from the SDP
+      // before setRemoteDescription so WebRTC cannot send a single packet to the caller
+      // while the phone is still ringing.
+      const sanitizedSdp = stripSdpCandidates(offerSignal.payload.sdp);
+      await record.pc.setRemoteDescription({
+        type: offerSignal.payload.type || "offer",
+        sdp: sanitizedSdp
+      });
+      if (
+        record.disposed || record.promoted || prewarmedIncoming !== record ||
+        !currentCall || currentCall.callId !== record.callId || currentCall.status !== "ringing"
+      ) {
+        return;
+      }
+      // Negotiate bidirectional sendrecv now without opening the microphone;
+      // replaceTrack attaches the real microphone seamlessly after Answer.
+      ensureAudioTransceiverSendRecv(record.pc);
+      const rawAnswer = await record.pc.createAnswer();
+      const answer = await applyLocalDescriptionWithOpusTuning(record.pc, rawAnswer);
+      if (
+        record.disposed || record.promoted || prewarmedIncoming !== record ||
+        !currentCall || currentCall.callId !== record.callId || currentCall.status !== "ringing"
+      ) {
+        return;
+      }
+      record.localAnswerPayload = {
+        type: answer.type,
+        sdp: answer.sdp,
+        negotiationId: record.negotiationId
+      };
+      // Backfill negotiationId on any early local ICE candidates gathered before payload finalized.
+      for (const item of record.localIcePayloads) {
+        if (item && item.negotiationId === null) item.negotiationId = record.negotiationId;
+      }
+      logCallEvent("предобработка ответа", "SDP и ICE готовы");
+    } catch {
+      if (!record.promoted) {
+        record.localAnswerPayload = null;
+      }
+    } finally {
+      record.preparePromise = null;
+    }
+  })();
+}
+
+function handleIncomingPreOfferEvent(event) {
+  if (!currentCall || isGroupCall(currentCall)) return;
+  if (currentCall.callId !== event.callId || currentCall.direction !== "incoming" || currentCall.status !== "ringing") return;
+  if (peerConnection || peerConnectionPromise || answeredLocally) return;
+
+  const incomingSignals = Array.isArray(event.signals)
+    ? event.signals
+    : (event.signal ? [event.signal] : []);
+  if (!incomingSignals.length) return;
+
+  if (!prewarmedIncoming || prewarmedIncoming.callId !== event.callId) {
+    prewarmIncomingPeerConnection(currentCall);
+    if (!prewarmedIncoming || prewarmedIncoming.callId !== event.callId) {
+      disposePrewarmedIncoming();
+      prewarmedIncoming = createPrewarmedIncomingRecord(event.callId);
+    }
+  }
+  const record = prewarmedIncoming;
+  for (const signal of incomingSignals) {
+    if (!signal || typeof signal !== "object") continue;
+    if (signal.kind === "offer" && signal.payload?.sdp) {
+      if (!record.remoteOfferSignal) {
+        record.remoteOfferSignal = signal;
+        prepareIncomingPreAnswer(record, signal);
+      }
+    } else if (signal.kind === "ice" && signal.payload) {
+      const seq = Number(signal.sequence);
+      const alreadyBuffered = Number.isFinite(seq) && seq > 0 &&
+        record.remoteIceSignals.some((entry) => Number(entry.sequence) === seq);
+      if (!alreadyBuffered && record.remoteIceSignals.length < 64) {
+        record.remoteIceSignals.push(signal);
+      }
+    }
+  }
+}
+
+function bindPeerConnectionListeners(pc, discoveredCandidateTypes, profileSessionId) {
+  pc.addEventListener("icecandidate", (event) => {
+    if (!currentCall || peerConnection !== pc) return;
+    if (!event.candidate) {
+      void iceBatcher.flushNow();
+      return;
+    }
+    const candidate = event.candidate;
+    const candidateType = /\btyp (host|srflx|prflx|relay)\b/.exec(candidate.candidate)?.[1] ?? "неизвестно";
+    if (candidateType === "relay") relayCandidateSeen = true;
+    callProfiler.mark("first_local_ice", profileSessionId, { meta: candidateType });
+    callProfiler.setMeta({ firstLocalIceType: candidateType }, profileSessionId);
+    if (!discoveredCandidateTypes.has(candidateType)) {
+      discoveredCandidateTypes.add(candidateType);
+      logCallEvent("ICE получен", candidateType);
+    }
+    iceBatcher.push({
+      kind: "ice",
+      payload: {
+        candidate: candidate.candidate,
+        sdpMid: candidate.sdpMid,
+        sdpMLineIndex: candidate.sdpMLineIndex,
+        usernameFragment: candidate.usernameFragment ?? null,
+        negotiationId: currentCall.direction === "outgoing" ? localNegotiationId : remoteNegotiationId
+      }
+    });
+  });
+  pc.addEventListener("icecandidateerror", (event) => {
+    const code = Number(event.errorCode);
+    if (peerConnection === pc) logCallEvent("ICE ошибка", Number.isInteger(code) ? String(code) : "неизвестно");
+  });
+  pc.addEventListener("icegatheringstatechange", () => {
+    if (peerConnection !== pc) return;
+    logCallEvent("ICE состояние", `сбор ${pc.iceGatheringState}`);
+    if (pc.iceGatheringState === "complete") {
+      void iceBatcher.flushNow();
+    }
+    if (pc.iceGatheringState === "complete" && !discoveredCandidateTypes.has("relay") &&
+        pc.getConfiguration?.().iceTransportPolicy === "relay") {
+      logCallEvent("TURN не дал relay", "кандидаты не получены");
+      setCallStatus("TURN не предоставил маршрут. Проверьте подключение к серверу TURN в этой сети.");
+    }
+  });
+  pc.addEventListener("signalingstatechange", () => {
+    if (peerConnection === pc) logCallEvent("состояние звонка", pc.signalingState);
+  });
+  pc.addEventListener("track", (event) => {
+    if (peerConnection !== pc) return;
+    callProfiler.mark("remote_track", profileSessionId);
+    logCallEvent("SDP ответ", "удалённая аудиодорожка");
+    const stream = event.streams[0] ?? new MediaStream([event.track]);
+    elements.callRemoteAudio.srcObject = stream;
+    applyJitterBufferTarget(event.receiver, jitterController.targetMs);
+    void Promise.resolve().then(() => elements.callRemoteAudio.play()).then(() => {
+      if (peerConnection !== pc) return;
+      remotePlaybackBlocked = false;
+      if (!recoveryPending) elements.callResumeButton.hidden = true;
+    }).catch(() => {
+      if (peerConnection !== pc) return;
+      remotePlaybackBlocked = true;
+      logCallEvent("воспроизведение заблокировано", "нужно нажать включить звук");
+      elements.callResumeButton.hidden = false;
+      elements.callResumeButton.textContent = "Включить звук";
+      setCallStatus("Соединение есть, но Safari заблокировал воспроизведение. Нажмите «Включить звук».");
+    });
+  });
+  pc.addEventListener("connectionstatechange", () => {
+    if (peerConnection !== pc) return;
+    handlePeerConnectionState(pc);
+  });
+  pc.addEventListener("iceconnectionstatechange", () => {
+    if (peerConnection !== pc) return;
+    handleIceConnectionState(pc);
+  });
 }
 
 function ensureAudioTransceiverSendRecv(pc) {
@@ -1600,8 +2063,11 @@ async function createPeerConnection({ iceServers: providedIceServers = null, ref
     prewarmedIncoming &&
     prewarmedIncoming.callId === currentCall?.callId &&
     prewarmedIncoming.policy === desiredPolicy &&
+    !prewarmedIncoming.prepareStarted &&
+    !prewarmedIncoming.localAnswerPayload &&
     prewarmedIncoming.pc?.signalingState === "stable"
   ) {
+    prewarmedIncoming.promoted = true;
     pc = prewarmedIncoming.pc;
     prewarmedIncoming = null;
   } else {
@@ -1630,79 +2096,7 @@ async function createPeerConnection({ iceServers: providedIceServers = null, ref
   }
   callProfiler.mark("pc_created", profileSessionId);
 
-  pc.addEventListener("icecandidate", (event) => {
-    if (!currentCall || peerConnection !== pc) return;
-    if (!event.candidate) {
-      void iceBatcher.flushNow();
-      return;
-    }
-    const candidate = event.candidate;
-    const candidateType = /\btyp (host|srflx|prflx|relay)\b/.exec(candidate.candidate)?.[1] ?? "неизвестно";
-    if (candidateType === "relay") relayCandidateSeen = true;
-    callProfiler.mark("first_local_ice", profileSessionId, { meta: candidateType });
-    callProfiler.setMeta({ firstLocalIceType: candidateType }, profileSessionId);
-    if (!discoveredCandidateTypes.has(candidateType)) {
-      discoveredCandidateTypes.add(candidateType);
-      logCallEvent("ICE получен", candidateType);
-    }
-    iceBatcher.push({
-      kind: "ice",
-      payload: {
-        candidate: candidate.candidate,
-        sdpMid: candidate.sdpMid,
-        sdpMLineIndex: candidate.sdpMLineIndex,
-        usernameFragment: candidate.usernameFragment ?? null,
-        negotiationId: currentCall.direction === "outgoing" ? localNegotiationId : remoteNegotiationId
-      }
-    });
-  });
-  pc.addEventListener("icecandidateerror", (event) => {
-    const code = Number(event.errorCode);
-    if (peerConnection === pc) logCallEvent("ICE ошибка", Number.isInteger(code) ? String(code) : "неизвестно");
-  });
-  pc.addEventListener("icegatheringstatechange", () => {
-    if (peerConnection !== pc) return;
-    logCallEvent("ICE состояние", `сбор ${pc.iceGatheringState}`);
-    if (pc.iceGatheringState === "complete") {
-      void iceBatcher.flushNow();
-    }
-    if (pc.iceGatheringState === "complete" && !discoveredCandidateTypes.has("relay") &&
-        pc.getConfiguration?.().iceTransportPolicy === "relay") {
-      logCallEvent("TURN не дал relay", "кандидаты не получены");
-      setCallStatus("TURN не предоставил маршрут. Проверьте подключение к серверу TURN в этой сети.");
-    }
-  });
-  pc.addEventListener("signalingstatechange", () => {
-    if (peerConnection === pc) logCallEvent("состояние звонка", pc.signalingState);
-  });
-  pc.addEventListener("track", (event) => {
-    if (peerConnection !== pc) return;
-    callProfiler.mark("remote_track", profileSessionId);
-    logCallEvent("SDP ответ", "удалённая аудиодорожка");
-    const stream = event.streams[0] ?? new MediaStream([event.track]);
-    elements.callRemoteAudio.srcObject = stream;
-    applyJitterBufferTarget(event.receiver, jitterController.targetMs);
-    void Promise.resolve().then(() => elements.callRemoteAudio.play()).then(() => {
-      if (peerConnection !== pc) return;
-      remotePlaybackBlocked = false;
-      if (!recoveryPending) elements.callResumeButton.hidden = true;
-    }).catch(() => {
-      if (peerConnection !== pc) return;
-      remotePlaybackBlocked = true;
-      logCallEvent("воспроизведение заблокировано", "нужно нажать включить звук");
-      elements.callResumeButton.hidden = false;
-      elements.callResumeButton.textContent = "Включить звук";
-      setCallStatus("Соединение есть, но Safari заблокировал воспроизведение. Нажмите «Включить звук».");
-    });
-  });
-  pc.addEventListener("connectionstatechange", () => {
-    if (peerConnection !== pc) return;
-    handlePeerConnectionState(pc);
-  });
-  pc.addEventListener("iceconnectionstatechange", () => {
-    if (peerConnection !== pc) return;
-    handleIceConnectionState(pc);
-  });
+  bindPeerConnectionListeners(pc, discoveredCandidateTypes, profileSessionId);
   if (epoch !== peerCreationEpoch) {
     pc.close();
     throw new Error("Создание устаревшего аудиосоединения отменено.");

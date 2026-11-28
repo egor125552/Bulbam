@@ -504,22 +504,64 @@ export class CallRoom {
     if (action === "answer") {
       if (actorUserId !== call.calleeUserId) return forbidden("call_answer_forbidden", "Ответить может только получатель звонка.");
       if (call.status !== "ringing") return conflictResponse("call_not_ringing", "Звонок уже не ожидает ответа.");
+      const rawAnswerSignals = Array.isArray(body.signals) ? body.signals : [];
+      if (rawAnswerSignals.length > 32) {
+        return invalid("invalid_call_signal", "Некорректный пакет WebRTC-сигналов.");
+      }
+      const validatedAnswerSignals: Array<{ kind: "answer" | "ice"; payload: unknown }> = [];
+      for (const rawItem of rawAnswerSignals) {
+        if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+          return invalid("invalid_call_signal", "Неизвестный тип WebRTC-сигнала.");
+        }
+        const item = rawItem as Record<string, unknown>;
+        const kind = stringValue(item.kind);
+        if (kind !== "answer" && kind !== "ice") {
+          return invalid("invalid_call_signal", "В ответе на звонок допустимы только SDP answer и ICE.");
+        }
+        validatedAnswerSignals.push({ kind, payload: item.payload });
+      }
       const now = Date.now();
       const updated: CallRoomRecord = { ...call, status: "accepted", answeredAt: now, updatedAt: now,
         calleeSessionId: stringValue(body.actorSessionId) || null };
-      await this.state.storage.put(CALL_KEY, updated);
-      const [storedSignals] = await Promise.all([
-        this.state.storage.get<CallRoomSignal[]>(SIGNALS_KEY),
+      const existingSignals = await this.state.storage.get<CallRoomSignal[]>(SIGNALS_KEY) ?? [];
+      let seq = existingSignals.at(-1)?.sequence ?? 0;
+      const createdCalleeSignals: CallRoomSignal[] = validatedAnswerSignals.map((entry) => ({
+        sequence: ++seq,
+        callId: updated.callId,
+        senderUserId: actorUserId,
+        kind: entry.kind,
+        payload: entry.payload,
+        createdAt: now
+      }));
+      const writes: Array<Promise<unknown>> = [this.state.storage.put(CALL_KEY, updated)];
+      if (createdCalleeSignals.length) {
+        writes.push(
+          this.state.storage.put(SIGNALS_KEY, [...existingSignals, ...createdCalleeSignals].slice(-MAX_SIGNALS))
+        );
+      }
+      await Promise.all(writes);
+
+      const callerEvent: Record<string, unknown> = {
+        type: "call.answered",
+        callId: updated.callId,
+        conversationId: updated.conversationId,
+        answeredAt: updated.answeredAt
+      };
+      if (createdCalleeSignals.length) {
+        callerEvent.signals = createdCalleeSignals;
+      }
+      await Promise.all([
         this.stopRingPushes(),
         this.syncActivePointers(updated),
-        this.realtime.publishToUsers([updated.callerUserId, updated.calleeUserId], {
+        this.realtime.publishToUsers([updated.callerUserId], callerEvent),
+        this.realtime.publishToUsers([updated.calleeUserId], {
           type: "call.answered",
           callId: updated.callId,
           conversationId: updated.conversationId,
           answeredAt: updated.answeredAt
         })
       ]);
-      const initialSignals = (storedSignals ?? []).filter((signal) =>
+      const initialSignals = existingSignals.filter((signal) =>
         signal.senderUserId !== actorUserId &&
         (!signal.targetUserId || signal.targetUserId === actorUserId)
       );
@@ -696,6 +738,13 @@ export class CallRoom {
         conversationId: call.conversationId,
         signal
       });
+    } else if (isCallerPreOffer) {
+      await this.realtime.publishToUsers([call.calleeUserId], {
+        type: "call.preoffer",
+        callId,
+        conversationId: call.conversationId,
+        signal
+      });
     }
     return result({ ok: true, signal }, 201);
   }
@@ -816,6 +865,13 @@ export class CallRoom {
       const recipientUserId = actorUserId === call.callerUserId ? call.calleeUserId : call.callerUserId;
       await this.realtime.publishToUsers([recipientUserId], {
         type: "call.signals",
+        callId,
+        conversationId: call.conversationId,
+        signals: created
+      });
+    } else if (call.status === "ringing" && actorUserId === call.callerUserId) {
+      await this.realtime.publishToUsers([call.calleeUserId], {
+        type: "call.preoffer",
         callId,
         conversationId: call.conversationId,
         signals: created

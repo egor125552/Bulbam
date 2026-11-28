@@ -71,7 +71,9 @@ export async function handleCallHttp(
     let call;
     let signals;
     if (action === "answer") {
-      const answered = await service.answerWithSignals(actor, conversationId, callId);
+      const body = await readOptionalJsonObject(request);
+      const bundledSignals = Array.isArray(body.signals) ? body.signals : undefined;
+      const answered = await service.answerWithSignals(actor, conversationId, callId, bundledSignals);
       call = answered.call;
       signals = answered.signals;
     } else if (action === "join") {

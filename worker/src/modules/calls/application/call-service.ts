@@ -293,7 +293,12 @@ export class CallService {
     return result.call;
   }
 
-  async answerWithSignals(actor: CallActor, rawConversationId: string, rawCallId: string): Promise<{
+  async answerWithSignals(
+    actor: CallActor,
+    rawConversationId: string,
+    rawCallId: string,
+    rawSignals?: unknown[]
+  ): Promise<{
     call: any;
     signals?: CallRoomSignal[];
   }> {
@@ -303,9 +308,31 @@ export class CallService {
     if (isGroupConversation(conversation)) {
       return { call: await this.join(actor, conversationId, callId) };
     }
+    let validatedSignals: Array<{ kind: string; payload: unknown }> | undefined;
+    if (Array.isArray(rawSignals) && rawSignals.length > 0) {
+      if (rawSignals.length > 32) {
+        badRequest("invalid_call_signal", "Некорректный пакет WebRTC-сигналов.");
+      }
+      validatedSignals = rawSignals.map((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) {
+          badRequest("invalid_call_signal", "Неизвестный тип WebRTC-сигнала.");
+        }
+        const validated = validateSignal(item as Record<string, unknown>);
+        if (validated.kind !== "answer" && validated.kind !== "ice") {
+          badRequest("invalid_call_signal", "В ответе на звонок допустимы только SDP answer и ICE.");
+        }
+        return { kind: validated.kind, payload: validated.payload };
+      });
+    }
     const payload = await this.roomRequest(conversationId, "/transition", {
       method: "POST",
-      body: JSON.stringify({ callId, actorUserId: actor.userId, actorSessionId: actor.sessionId ?? null, action: "answer" })
+      body: JSON.stringify({
+        callId,
+        actorUserId: actor.userId,
+        actorSessionId: actor.sessionId ?? null,
+        action: "answer",
+        ...(validatedSignals ? { signals: validatedSignals } : {})
+      })
     });
     return {
       call: payload.call,

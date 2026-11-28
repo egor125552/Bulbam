@@ -781,11 +781,24 @@ function makeSyntheticIce(index) {
   };
 }
 
-async function runCallBenchmark({ sandbox: externalSandbox = null } = {}) {
+async function runCallBenchmark({ sandbox: externalSandbox = null, simRttMs = 0, simTurnGatherMs = 0, simSdpAnswerMs = 0 } = {}) {
   const ownedSandbox = !externalSandbox;
   const sandbox = externalSandbox || (await seedSandbox({ persist: KEEP_AFTER }));
   const { alice, bob, carol } = sandbox._clients;
   const { directChatId, groupChatId } = sandbox.chats;
+  const oneWayMs = Math.max(0, Math.round(simRttMs / 2));
+  const simSleep = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+  const simRequest = async (client, path, options = {}) => {
+    await simSleep(oneWayMs);
+    const res = await client.request(path, options);
+    await simSleep(oneWayMs);
+    return res;
+  };
+  const waitWsWithSimDelay = async (ws, predicate, opts) => {
+    const evt = await ws.waitFor(predicate, opts);
+    await simSleep(oneWayMs);
+    return { ...evt, simulatedReceivedAtMs: performance.now() };
+  };
 
   let wsAlice = null;
   let wsBob = null;
@@ -807,18 +820,19 @@ async function runCallBenchmark({ sandbox: externalSandbox = null } = {}) {
     const directRoot = `/api/v1/chats/${directChatId}/calls`;
     const bobMark1 = wsBob.mark();
     const directStartT0 = performance.now();
-    const startDirectRes = await alice.request(directRoot, { method: "POST" });
+    const startDirectRes = await simRequest(alice, directRoot, { method: "POST" });
     assert(startDirectRes.ok, `Direct call start failed: ${JSON.stringify(startDirectRes.data)}`);
     const directCallId = startDirectRes.data.call.callId;
     const directCallRoot = `${directRoot}/${directCallId}`;
 
-    const bobRingEvt = await wsBob.waitFor(
+    const bobRingEvt = await waitWsWithSimDelay(
+      wsBob,
       (evt) => evt?.type === "call.ringing" && evt?.call?.callId === directCallId,
       { since: bobMark1, timeoutMs: 4000, label: "direct call.ringing on Bob WS" }
     );
-    const directRingDeliveryWsMs = roundMs(bobRingEvt.receivedAtMs - directStartT0);
+    const directRingDeliveryWsMs = roundMs(bobRingEvt.simulatedReceivedAtMs - directStartT0);
 
-    const preOfferRes = await alice.request(`${directCallRoot}/signals`, {
+    const preOfferRes = await simRequest(alice, `${directCallRoot}/signals`, {
       method: "POST",
       body: {
         kind: "offer",
@@ -827,15 +841,17 @@ async function runCallBenchmark({ sandbox: externalSandbox = null } = {}) {
     });
     assert(preOfferRes.ok, `Direct pre-offer failed: ${JSON.stringify(preOfferRes.data)}`);
 
+    // --- LEGACY DIRECT CALL (multi-hop: empty POST /answer -> SDP answer -> TURN gather -> ICE batch) ---
     const aliceAnsMark = wsAlice.mark();
     const answerT0 = performance.now();
-    const answerDirectRes = await bob.request(`${directCallRoot}/answer`, { method: "POST" });
+    const answerDirectRes = await simRequest(bob, `${directCallRoot}/answer`, { method: "POST" });
     assert(answerDirectRes.ok, `Direct answer failed: ${JSON.stringify(answerDirectRes.data)}`);
-    const aliceAnsweredEvt = await wsAlice.waitFor(
+    const aliceAnsweredEvt = await waitWsWithSimDelay(
+      wsAlice,
       (evt) => evt?.type === "call.answered" && evt?.callId === directCallId,
       { since: aliceAnsMark, timeoutMs: 4000, label: "direct call.answered on Alice WS" }
     );
-    const directAnswerDeliveryWsMs = roundMs(aliceAnsweredEvt.receivedAtMs - answerT0);
+    const directAnswerDeliveryWsMs = roundMs(aliceAnsweredEvt.simulatedReceivedAtMs - answerT0);
 
     const pullPreOfferRes = await bob.request(`${directCallRoot}/signals?after=0`);
     assert(
@@ -844,9 +860,10 @@ async function runCallBenchmark({ sandbox: externalSandbox = null } = {}) {
       `Bob did not receive buffered pre-offer after answer: ${JSON.stringify(pullPreOfferRes.data)}`
     );
 
+    await simSleep(simSdpAnswerMs);
     const aliceSdpAnsMark = wsAlice.mark();
     const sdpAnsT0 = performance.now();
-    const sdpAnsRes = await bob.request(`${directCallRoot}/signals`, {
+    const sdpAnsRes = await simRequest(bob, `${directCallRoot}/signals`, {
       method: "POST",
       body: {
         kind: "answer",
@@ -854,15 +871,17 @@ async function runCallBenchmark({ sandbox: externalSandbox = null } = {}) {
       }
     });
     assert(sdpAnsRes.ok, `Direct SDP answer failed: ${JSON.stringify(sdpAnsRes.data)}`);
-    const aliceSdpAnsEvt = await wsAlice.waitFor(
+    const aliceSdpAnsEvt = await waitWsWithSimDelay(
+      wsAlice,
       (evt) => evt?.type === "call.signal" && evt?.callId === directCallId && evt?.signal?.kind === "answer",
       { since: aliceSdpAnsMark, timeoutMs: 4000, label: "direct SDP answer WS delivery" }
     );
-    const directSdpAnswerWsMs = roundMs(aliceSdpAnsEvt.receivedAtMs - sdpAnsT0);
+    const directSdpAnswerWsMs = roundMs(aliceSdpAnsEvt.simulatedReceivedAtMs - sdpAnsT0);
 
+    await simSleep(simTurnGatherMs);
     const bobIceMark = wsBob.mark();
     const iceBatchT0 = performance.now();
-    const iceBatchRes = await alice.request(`${directCallRoot}/signals`, {
+    const iceBatchRes = await simRequest(alice, `${directCallRoot}/signals`, {
       method: "POST",
       body: {
         signals: [
@@ -873,12 +892,14 @@ async function runCallBenchmark({ sandbox: externalSandbox = null } = {}) {
       }
     });
     assert(iceBatchRes.ok, `Direct ICE batch failed: ${JSON.stringify(iceBatchRes.data)}`);
-    const bobIceEvt = await wsBob.waitFor(
+    const bobIceEvt = await waitWsWithSimDelay(
+      wsBob,
       (evt) => evt?.type === "call.signals" && evt?.callId === directCallId && Array.isArray(evt?.signals) && evt.signals.length === 3,
       { since: bobIceMark, timeoutMs: 4000, label: "direct ICE batch WS delivery" }
     );
-    const directIceBatchWsMs = roundMs(bobIceEvt.receivedAtMs - iceBatchT0);
-    const directTotalSignalingSetupMs = roundMs(bobIceEvt.receivedAtMs - directStartT0);
+    const directIceBatchWsMs = roundMs(bobIceEvt.simulatedReceivedAtMs - iceBatchT0);
+    const legacyPostAnswerReadyMs = roundMs(bobIceEvt.simulatedReceivedAtMs - answerT0);
+    const directTotalSignalingSetupMs = roundMs(bobIceEvt.simulatedReceivedAtMs - directStartT0);
 
     const bobEndMark = wsBob.mark();
     const endDirectT0 = performance.now();
@@ -889,6 +910,66 @@ async function runCallBenchmark({ sandbox: externalSandbox = null } = {}) {
       { since: bobEndMark, timeoutMs: 4000, label: "direct call.ended on Bob WS" }
     );
     const directEndDeliveryWsMs = roundMs(bobEndEvt.receivedAtMs - endDirectT0);
+
+    // --- SINGLE-FLIGHT DIRECT CALL (call.preoffer during ringing -> 1 POST /answer with SDP answer + TURN relay) ---
+    const bobSfRingMark = wsBob.mark();
+    const sfStartRes = await simRequest(alice, directRoot, { method: "POST" });
+    assert(sfStartRes.ok, `Single-flight call start failed: ${JSON.stringify(sfStartRes.data)}`);
+    const sfCallId = sfStartRes.data.call.callId;
+    const sfCallRoot = `${directRoot}/${sfCallId}`;
+    await waitWsWithSimDelay(
+      wsBob,
+      (evt) => evt?.type === "call.ringing" && evt?.call?.callId === sfCallId,
+      { since: bobSfRingMark, timeoutMs: 4000, label: "single-flight call.ringing on Bob WS" }
+    );
+
+    const bobPreOfferMark = wsBob.mark();
+    const sfPreOfferT0 = performance.now();
+    const sfPreOfferRes = await simRequest(alice, `${sfCallRoot}/signals`, {
+      method: "POST",
+      body: {
+        kind: "offer",
+        payload: { type: "offer", sdp: makeSyntheticSdp("offer", "sf-preoffer") }
+      }
+    });
+    assert(sfPreOfferRes.ok, `Single-flight pre-offer failed: ${JSON.stringify(sfPreOfferRes.data)}`);
+    const bobPreOfferEvt = await waitWsWithSimDelay(
+      wsBob,
+      (evt) => evt?.type === "call.preoffer" && evt?.callId === sfCallId && evt?.signal?.kind === "offer",
+      { since: bobPreOfferMark, timeoutMs: 4000, label: "call.preoffer on Bob WS" }
+    );
+    const sfPreOfferWsMs = roundMs(bobPreOfferEvt.simulatedReceivedAtMs - sfPreOfferT0);
+
+    // While ringing, Bob pre-computes SDP answer + gathers TURN relay in RAM (zero audio, zero leak).
+    await simSleep(simSdpAnswerMs + simTurnGatherMs);
+
+    // NOW Bob taps "Ответить": ONE POST /answer carrying SDP answer + host/relay ICE!
+    const aliceSfAnsMark = wsAlice.mark();
+    const sfAnswerT0 = performance.now();
+    const sfAnswerHttpPromise = simRequest(bob, `${sfCallRoot}/answer`, {
+      method: "POST",
+      body: {
+        signals: [
+          { kind: "answer", payload: { type: "answer", sdp: makeSyntheticSdp("answer", "sf-answer") } },
+          { kind: "ice", payload: makeSyntheticIce(10) },
+          { kind: "ice", payload: { ...makeSyntheticIce(11), candidate: "candidate:11 1 udp 41885439 198.51.100.20 3478 typ relay" } }
+        ]
+      }
+    });
+    const aliceSfAnsweredEvt = await waitWsWithSimDelay(
+      wsAlice,
+      (evt) =>
+        evt?.type === "call.answered" &&
+        evt?.callId === sfCallId &&
+        Array.isArray(evt?.signals) &&
+        evt.signals.length === 3,
+      { since: aliceSfAnsMark, timeoutMs: 4000, label: "single-flight call.answered+signals on Alice WS" }
+    );
+    const singleFlightPostAnswerReadyMs = roundMs(aliceSfAnsweredEvt.simulatedReceivedAtMs - sfAnswerT0);
+    const sfAnswerRes = await sfAnswerHttpPromise;
+    assert(sfAnswerRes.ok, `Single-flight answer failed: ${JSON.stringify(sfAnswerRes.data)}`);
+    const sfEndRes = await alice.request(`${sfCallRoot}/end`, { method: "POST" });
+    assert(sfEndRes.ok, `Single-flight end failed: ${JSON.stringify(sfEndRes.data)}`);
 
     const groupRoot = `/api/v1/chats/${groupChatId}/calls`;
     const bobGroupRingMark = wsBob.mark();
@@ -1037,9 +1118,24 @@ async function runCallBenchmark({ sandbox: externalSandbox = null } = {}) {
         sdpAnswerDeliveryWsMs: directSdpAnswerWsMs,
         iceBatch3HttpMs: iceBatchRes.elapsedMs,
         iceBatch3DeliveryWsMs: directIceBatchWsMs,
+        legacyPostAnswerReadyMs,
         totalSignalingSetupMs: directTotalSignalingSetupMs,
         endHttpMs: endDirectRes.elapsedMs,
         endDeliveryWsMs: directEndDeliveryWsMs
+      },
+      singleFlightDirectCall: {
+        callId: sfCallId,
+        simRttMs,
+        simSdpAnswerMs,
+        simTurnGatherMs,
+        preOfferPushWsMs: sfPreOfferWsMs,
+        singleFlightAnswerHttpMs: sfAnswerRes.elapsedMs,
+        singleFlightPostAnswerReadyMs,
+        legacyPostAnswerReadyMs,
+        savedMs: roundMs(legacyPostAnswerReadyMs - singleFlightPostAnswerReadyMs),
+        speedupPct: legacyPostAnswerReadyMs > 0
+          ? Math.round(((legacyPostAnswerReadyMs - singleFlightPostAnswerReadyMs) / legacyPostAnswerReadyMs) * 100)
+          : 0
       },
       groupCall: {
         callId: groupCallId,
@@ -1319,15 +1415,21 @@ async function main() {
 
   if (command === "bench-calls") {
     const rounds = Math.max(1, Math.min(10, Number(flags.rounds || 1)));
+    const simRttMs = Math.max(0, Math.min(2000, Number(flags["sim-rtt-ms"] || 0)));
+    const simTurnGatherMs = Math.max(0, Math.min(2000, Number(flags["sim-turn-ms"] || (simRttMs > 0 ? 200 : 0))));
+    const simSdpAnswerMs = Math.max(0, Math.min(1000, Number(flags["sim-sdp-ms"] || (simRttMs > 0 ? 70 : 0))));
     const results = [];
     for (let i = 0; i < rounds; i += 1) {
-      const { report, cleanup } = await runCallBenchmark();
+      const { report, cleanup } = await runCallBenchmark({ simRttMs, simTurnGatherMs, simSdpAnswerMs });
       results.push({ round: i + 1, ...report, cleanup });
     }
     printJson({
       ok: true,
       baseUrl: BASE_URL,
       rounds,
+      simRttMs,
+      simTurnGatherMs,
+      simSdpAnswerMs,
       ...(rounds === 1 ? { benchmark: results[0] } : { benchmarks: results })
     });
     return;

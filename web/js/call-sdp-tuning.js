@@ -64,6 +64,18 @@ export function tuneOpusSdp(sdp, profileId = "normal") {
   return updated.join(lineEnding);
 }
 
+// Strips embedded ICE candidate lines from a caller pre-offer before the callee
+// presses Answer so the callee's browser can prepare SDP answer and gather its
+// own local STUN/TURN candidates without ever sending packets to the caller early.
+export function stripSdpCandidates(sdp) {
+  if (typeof sdp !== "string" || !sdp) return sdp;
+  const lineEnding = sdp.includes("\r\n") ? "\r\n" : "\n";
+  return sdp
+    .split(/\r?\n/)
+    .filter((line) => !/^a=(?:candidate:|end-of-candidates\b)/i.test(line))
+    .join(lineEnding);
+}
+
 function parseFmtpParams(raw) {
   const map = new Map();
   for (const part of String(raw || "").split(";")) {
