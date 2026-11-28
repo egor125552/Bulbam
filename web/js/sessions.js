@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { translateText } from "./i18n.js";
 import { detachPushSubscription } from "./push.js";
 import {
   announce,
@@ -7,6 +8,8 @@ import {
   getCurrentSession,
   showSignedOut
 } from "./ui.js";
+
+let sessionsLoaded = false;
 
 function sessionBulkElements() {
   return {
@@ -25,15 +28,50 @@ function closeRevokeAllConfirm({ returnFocus = false } = {}) {
   if (returnFocus) revokeAllToggle?.focus();
 }
 
+function renderSessionsLoading() {
+  if (!elements.sessionsRoot) return;
+  elements.sessionsRoot.setAttribute("aria-busy", "true");
+  if (!sessionsLoaded) {
+    elements.sessionsRoot.replaceChildren();
+    const p = document.createElement("p");
+    p.className = "loading-state-text";
+    p.setAttribute("role", "status");
+    p.textContent = translateText("Загрузка устройств…");
+    elements.sessionsRoot.append(p);
+  }
+}
+
+function renderSessionsError(message) {
+  if (!elements.sessionsRoot) return;
+  elements.sessionsRoot.removeAttribute("aria-busy");
+  if (sessionsLoaded) return;
+  elements.sessionsRoot.replaceChildren();
+  const wrap = document.createElement("div");
+  wrap.className = "loading-state-error";
+  const p = document.createElement("p");
+  p.setAttribute("role", "status");
+  p.textContent = `${translateText("Не удалось получить список сессий")}: ${message}`;
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.textContent = translateText("Повторить");
+  retry.addEventListener("click", () => void loadSessions());
+  wrap.append(p, retry);
+  elements.sessionsRoot.append(wrap);
+}
+
 export async function loadSessions({ quiet = false } = {}) {
   if (!getCurrentAccount()) return;
 
   elements.refreshSessionsButton.disabled = true;
+  renderSessionsLoading();
   try {
     const result = await api("/api/v1/sessions");
+    sessionsLoaded = true;
+    elements.sessionsRoot?.removeAttribute("aria-busy");
     renderSessions(result.sessions || []);
     if (!quiet) announce(`Активных сессий: ${result.sessions?.length || 0}.`);
   } catch (error) {
+    renderSessionsError(error.message);
     announce(`Не удалось получить список сессий: ${error.message}`);
   } finally {
     elements.refreshSessionsButton.disabled = false;
@@ -42,6 +80,18 @@ export async function loadSessions({ quiet = false } = {}) {
 
 export function setupSessions() {
   elements.refreshSessionsButton.addEventListener("click", () => loadSessions());
+  window.addEventListener("bulbam:account-changed", (event) => {
+    sessionsLoaded = false;
+    if (!event.detail?.account) {
+      elements.sessionsRoot?.replaceChildren();
+      elements.sessionsRoot?.removeAttribute("aria-busy");
+    }
+  });
+  window.addEventListener("bulbam:settings-screen-opened", (event) => {
+    if (event.detail?.id === "devices" && getCurrentAccount()) {
+      void loadSessions({ quiet: true });
+    }
+  });
 
   const { revokeOther, revokeAllToggle, confirmPanel, confirmYes, confirmCancel } = sessionBulkElements();
 

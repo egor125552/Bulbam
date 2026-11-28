@@ -160,12 +160,24 @@ async function enrollPasskey() {
     if(button) button.disabled=false;
   }
 }
+let passkeysLoaded = false;
+
 async function refreshPasskeys() {
   if(!getCurrentAccount()) return;
   const list=document.querySelector("#passkey-list");
   if(!list) return;
+  list.setAttribute("aria-busy","true");
+  if(!passkeysLoaded){
+    list.replaceChildren();
+    const loading=document.createElement("li");
+    loading.setAttribute("role","status");
+    loading.textContent="Загрузка ключей доступа…";
+    list.append(loading);
+  }
   try {
     const result=await api("/api/v1/passkeys");
+    passkeysLoaded=true;
+    list.removeAttribute("aria-busy");
     list.replaceChildren();
     if(!result.passkeys?.length){
       const li=document.createElement("li");
@@ -194,6 +206,8 @@ async function refreshPasskeys() {
       list.append(li);
     }
   } catch(error) {
+    list.removeAttribute("aria-busy");
+    if(!passkeysLoaded) list.replaceChildren();
     setStatus("Не удалось загрузить ключи доступа: "+error.message);
   }
 }
@@ -203,8 +217,15 @@ export function setupPasskeys(callback) {
   document.querySelector("#create-passkey")?.addEventListener("click",()=>void enrollPasskey());
   document.querySelector("#refresh-passkeys")?.addEventListener("click",()=>void refreshPasskeys());
   window.addEventListener("bulbam:account-changed",(event)=>{
+    passkeysLoaded=false;
     if(event.detail?.account) {
       stopConditionalAutofill();
+    } else {
+      document.querySelector("#passkey-list")?.replaceChildren();
+    }
+  });
+  window.addEventListener("bulbam:settings-screen-opened",(event)=>{
+    if(event.detail?.id==="security" && getCurrentAccount()) {
       void refreshPasskeys();
     }
   });

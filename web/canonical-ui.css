@@ -1836,9 +1836,31 @@ dialog::backdrop {
   background: #ffffff;
 }
 
+.empty-cap-icon.is-chat { background: linear-gradient(135deg, #6366f1, #4f46e5); }
 .empty-cap-icon.is-call { background: linear-gradient(135deg, var(--call-accent-bright), #0d9488); }
 .empty-cap-icon.is-voice { background: linear-gradient(135deg, var(--brand), #5a45f5); }
 .empty-cap-icon.is-file { background: linear-gradient(135deg, var(--file-accent), #2563eb); }
+
+.loading-state-text {
+  color: var(--muted);
+  font-size: 0.94rem;
+  padding: 0.85rem 0.65rem;
+}
+
+.loading-state-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.85rem 0.75rem;
+  color: var(--text);
+}
+
+.loading-state-error p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
 
 .empty-actions {
   display: flex;

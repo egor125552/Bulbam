@@ -1,15 +1,17 @@
 import {logTraceEvent,logDiagnostic,diagnosticErrorName} from "./diagnostics-log.js";
-import { api } from "./api.js";
+import { api, isSlowNetwork } from "./api.js";
 import { language } from "./i18n.js";
 import { formatPresence } from "./presence-format.js";
 
 let accountId = null;
 let heartbeatTimer = null;
 let refreshTimer = null;
+let startupTimer = null;
 let requestInFlight = false;
 let generation = 0;
 let statusList = [];
 let sharePresence = true;
+let settingsLoaded = false;
 
 function isCallActive() {
   return typeof document !== "undefined" && document.documentElement?.dataset?.bulbamCallActive === "true";
@@ -45,12 +47,20 @@ export function setupPresence() {
   });
 
   window.addEventListener("bulbam:language-changed", () => publishPresence());
+  window.addEventListener("bulbam:settings-screen-opened", (event) => {
+    if (event.detail?.id === "general" && accountId && !settingsLoaded) {
+      void loadSettings(generation);
+    }
+  });
   window.addEventListener("bulbam:account-changed", (event) => {
     generation++;
+    clearTimeout(startupTimer);
     clearInterval(heartbeatTimer);
     clearInterval(refreshTimer);
+    startupTimer=null;
     heartbeatTimer=null;
     refreshTimer=null;
+    settingsLoaded=false;
     accountId=event.detail?.account?.userId ?? null;
     statusList=[];
     publishPresence();
@@ -60,9 +70,13 @@ export function setupPresence() {
       return;
     }
     const currentGeneration=generation;
-    void loadSettings(currentGeneration);
-    void heartbeat();
-    void refreshPresence();
+    const startDelay = isSlowNetwork() ? 1_400 : 350;
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      if (currentGeneration !== generation || !accountId) return;
+      void heartbeat();
+      void refreshPresence();
+    }, startDelay);
     heartbeatTimer=setInterval(()=>void heartbeat(),20000);
     refreshTimer=setInterval(()=>void refreshPresence(),15000);
   });
@@ -110,6 +124,7 @@ async function loadSettings(currentGeneration) {
   try {
     const result=await api("/api/v1/presence/settings");
     if(currentGeneration!==generation)return;
+    settingsLoaded=true;
     sharePresence=result.sharePresence!==false;
     const checkbox=document.querySelector("#presence-share");
     if(checkbox)checkbox.checked=sharePresence;

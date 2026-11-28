@@ -1,127 +1,279 @@
-// Pure, deterministic jitter-buffer controller for WebRTC voice receivers.
+// Adaptive jitter-buffer & playout-delay drain controller for WebRTC audio receivers.
 //
-// Why this exists:
-// - Raising receiver.jitterBufferTarget during packet loss/jitter prevents
-//   choppy robotic speech on congested LTE/TURN links.
-// - Never resetting or relaxing it traps the call in permanent 250-300 ms lag
-//   even after the network recovers or a brand-new RTCPeerConnection is built.
+// Core problem on mobile / Edge / TURN networks:
+// When a burst of packet loss happens, WebRTC's NetEQ (and Safari/CoreAudio)
+// inflates the playout buffer to 400–2000 ms to conceal glitches, and often
+// refuses to shrink it back down after the network clears — leaving permanent
+// conversational lag.
+//
+// This controller solves that using real inbound-rtp telemetry (actual NetEQ
+// buffer delay = delta jitterBufferDelay / delta jitterBufferEmittedCount,
+// concealedSamples ratio, packet loss, and jitter), NOT a blind timer:
+// 1. During active loss bursts, protects speech with a bounded buffer target.
+// 2. As soon as losses stop while actual playout delay remains elevated,
+//    commands target = 0 ms ("drain" mode) so NetEQ accelerates playout and
+//    burns off accumulated lag immediately.
+// 3. If actual delay stays stuck >= 420 ms across 2 consecutive drain samples
+//    (typical Safari/WebKit CoreAudio stall), requests a safe soft audio
+//    element buffer flush (with cooldown) without dropping the call.
 
+export const JITTER_BUFFER_DRAIN_MS = 0;
 export const JITTER_BUFFER_ELEVATED_MS = 120;
 export const JITTER_BUFFER_HIGH_MS = 240;
 
-export function createJitterBufferController({
-  elevatedMs = JITTER_BUFFER_ELEVATED_MS,
-  highMs = JITTER_BUFFER_HIGH_MS
-} = {}) {
-  let targetMs = null;
-  let degradedSamples = 0;
-  let healthySamples = 0;
+const SEVERE_LOSS_RATE = 0.08;
+const ELEVATED_LOSS_RATE = 0.025;
+const SEVERE_JITTER_MS = 85;
+const ELEVATED_JITTER_MS = 45;
+const HEALTHY_LOSS_RATE = 0.015;
+const HEALTHY_JITTER_MS = 60;
+const SEVERE_CONCEALMENT_RATIO = 0.08;
+const ELEVATED_CONCEALMENT_RATIO = 0.035;
+const HEALTHY_CONCEALMENT_RATIO = 0.025;
 
-  function setTarget(next) {
-    const normalized = next === null ? null : Math.max(0, Math.round(Number(next) || 0));
+// Telemetry thresholds for active delay draining & stuck-buffer flush.
+const DRAIN_TRIGGER_DELAY_MS = 175;
+const DRAIN_EXCESS_OVER_TARGET_MS = 65;
+const DRAIN_CLEAR_DELAY_MS = 110;
+const STUCK_FLUSH_DELAY_MS = 420;
+const STUCK_FLUSH_SAMPLES = 2;
+const STUCK_FLUSH_COOLDOWN_MS = 6_000;
+
+export function createJitterBufferController({ now = () => Date.now() } = {}) {
+  let targetMs = null;
+  let mode = "auto"; // "auto" | "protect" | "drain" | "flush"
+  let badStreak = 0;
+  let healthyStreak = 0;
+  let drainStuckStreak = 0;
+  let lastFlushAt = 0;
+  let pendingAudioFlush = false;
+  let lastActualBufferDelayMs = null;
+
+  function transitionTo(nextTargetMs, nextMode = null) {
+    const normalized = nextTargetMs === null ? null : Math.max(0, Math.round(nextTargetMs));
     const changed = normalized !== targetMs;
     targetMs = normalized;
+    if (nextMode) {
+      mode = nextMode;
+    } else if (normalized === 0) {
+      mode = "drain";
+    } else if (normalized === null) {
+      mode = "auto";
+    } else {
+      mode = "protect";
+    }
     return { targetMs, changed };
+  }
+
+  function desiredSafeDelayMs(jitterMs) {
+    const j = Math.max(0, Number(jitterMs) || 0);
+    return Math.min(180, Math.max(55, Math.round(j * 2.2 + 30)));
+  }
+
+  function onStatsSample({
+    lossRate = 0,
+    jitterMs = 0,
+    packetDelta = 0,
+    actualBufferDelayMs = null,
+    concealedRatio = null,
+    autoDelayDrain = true
+  } = {}) {
+    if (!Number.isFinite(packetDelta) || packetDelta <= 0) {
+      return { targetMs, changed: false };
+    }
+
+    const loss = Math.max(0, Number(lossRate) || 0);
+    const jitter = Math.max(0, Number(jitterMs) || 0);
+    const hasDelayTelemetry = Number.isFinite(actualBufferDelayMs) && actualBufferDelayMs >= 0;
+    const actualDelay = hasDelayTelemetry ? Math.round(actualBufferDelayMs) : null;
+    const concealed = Number.isFinite(concealedRatio) && concealedRatio >= 0 ? concealedRatio : 0;
+    if (hasDelayTelemetry) lastActualBufferDelayMs = actualDelay;
+
+    const severe = loss >= SEVERE_LOSS_RATE ||
+      jitter >= SEVERE_JITTER_MS ||
+      concealed >= SEVERE_CONCEALMENT_RATIO;
+    const degraded = severe ||
+      loss >= ELEVATED_LOSS_RATE ||
+      jitter >= ELEVATED_JITTER_MS ||
+      concealed >= ELEVATED_CONCEALMENT_RATIO;
+    const healthy = loss <= HEALTHY_LOSS_RATE &&
+      jitter <= HEALTHY_JITTER_MS &&
+      concealed <= HEALTHY_CONCEALMENT_RATIO;
+
+    // 1. Telemetry-driven active playout delay drain (when actual NetEQ buffer delay is known).
+    if (hasDelayTelemetry && autoDelayDrain) {
+      const safeDelay = desiredSafeDelayMs(jitter);
+      const excessOverSafe = actualDelay - safeDelay;
+      const lossQuiet = loss <= HEALTHY_LOSS_RATE && concealed <= HEALTHY_CONCEALMENT_RATIO;
+
+      if (lossQuiet && (actualDelay >= DRAIN_TRIGGER_DELAY_MS || excessOverSafe >= DRAIN_EXCESS_OVER_TARGET_MS)) {
+        badStreak = 0;
+        healthyStreak = 0;
+        // Check if Safari/WebKit audio buffer stayed stuck despite active drain.
+        if (actualDelay >= STUCK_FLUSH_DELAY_MS && (mode === "drain" || targetMs === JITTER_BUFFER_DRAIN_MS)) {
+          drainStuckStreak += 1;
+          const currentTime = now();
+          if (drainStuckStreak >= STUCK_FLUSH_SAMPLES && (currentTime - lastFlushAt) >= STUCK_FLUSH_COOLDOWN_MS) {
+            lastFlushAt = currentTime;
+            drainStuckStreak = 0;
+            pendingAudioFlush = true;
+            return transitionTo(JITTER_BUFFER_DRAIN_MS, "flush");
+          }
+        } else if (actualDelay >= STUCK_FLUSH_DELAY_MS) {
+          // First sample seeing severe accumulated delay: enter drain immediately and count sample 1.
+          drainStuckStreak = 1;
+        } else {
+          drainStuckStreak = 0;
+        }
+        return transitionTo(JITTER_BUFFER_DRAIN_MS, "drain");
+      }
+
+      // If we were actively draining and the actual playout buffer has cleared down to normal,
+      // release back to NetEQ auto (null) so it stays responsive without starving jitter.
+      if (mode === "drain" || mode === "flush" || targetMs === JITTER_BUFFER_DRAIN_MS) {
+        drainStuckStreak = 0;
+        if (actualDelay <= Math.max(DRAIN_CLEAR_DELAY_MS, safeDelay + 15) && !severe) {
+          return transitionTo(null, "auto");
+        }
+      }
+
+      // Even during moderate jitter/loss, never push target higher than needed — keep lag bounded!
+      if (severe) {
+        badStreak = 0;
+        healthyStreak = 0;
+        drainStuckStreak = 0;
+        const boundedSevere = Math.min(180, Math.max(JITTER_BUFFER_ELEVATED_MS, safeDelay));
+        return transitionTo(boundedSevere, "protect");
+      }
+      if (degraded) {
+        healthyStreak = 0;
+        drainStuckStreak = 0;
+        badStreak += 1;
+        if (badStreak >= 2) {
+          badStreak = 0;
+          const boundedDegraded = Math.min(JITTER_BUFFER_ELEVATED_MS, Math.max(80, safeDelay));
+          return transitionTo(boundedDegraded, "protect");
+        }
+        return { targetMs, changed: false };
+      }
+      if (healthy) {
+        badStreak = 0;
+        drainStuckStreak = 0;
+        if (targetMs !== null) {
+          return transitionTo(null, "auto");
+        }
+      }
+      return { targetMs, changed: false };
+    }
+
+    // 2. Classic loss/jitter hysteresis path (preserved for environments without jitterBufferDelay).
+    if (severe) {
+      badStreak = 0;
+      healthyStreak = 0;
+      drainStuckStreak = 0;
+      return transitionTo(JITTER_BUFFER_HIGH_MS, "protect");
+    }
+
+    if (healthy && targetMs !== null) {
+      badStreak = 0;
+      drainStuckStreak = 0;
+      healthyStreak += 1;
+      if (healthyStreak >= 2) {
+        healthyStreak = 0;
+        if (targetMs > JITTER_BUFFER_ELEVATED_MS) return transitionTo(JITTER_BUFFER_ELEVATED_MS, "protect");
+        return transitionTo(null, "auto");
+      }
+      return { targetMs, changed: false };
+    }
+
+    if (degraded) {
+      healthyStreak = 0;
+      drainStuckStreak = 0;
+      badStreak += 1;
+      if (badStreak >= 2) {
+        badStreak = 0;
+        if (targetMs === null || targetMs === JITTER_BUFFER_DRAIN_MS) {
+          return transitionTo(JITTER_BUFFER_ELEVATED_MS, "protect");
+        }
+      }
+      return { targetMs, changed: false };
+    }
+
+    badStreak = 0;
+    healthyStreak = 0;
+    return { targetMs, changed: false };
+  }
+
+  function onNetworkStress(severity = "degraded") {
+    badStreak = 0;
+    healthyStreak = 0;
+    drainStuckStreak = 0;
+    const desired = severity === "severe" ? JITTER_BUFFER_HIGH_MS : JITTER_BUFFER_ELEVATED_MS;
+    if (targetMs !== null && targetMs >= desired) return { targetMs, changed: false };
+    return transitionTo(desired, "protect");
+  }
+
+  function onConnected({ recovered = false } = {}) {
+    badStreak = 0;
+    healthyStreak = 0;
+    drainStuckStreak = 0;
+    if (recovered) {
+      if (targetMs !== null && targetMs > JITTER_BUFFER_ELEVATED_MS) {
+        return transitionTo(JITTER_BUFFER_ELEVATED_MS, "protect");
+      }
+      return { targetMs, changed: false };
+    }
+    return transitionTo(null, "auto");
+  }
+
+  function consumeFlushRequest() {
+    if (!pendingAudioFlush) return false;
+    pendingAudioFlush = false;
+    return true;
+  }
+
+  function reset() {
+    badStreak = 0;
+    healthyStreak = 0;
+    drainStuckStreak = 0;
+    lastFlushAt = 0;
+    pendingAudioFlush = false;
+    lastActualBufferDelayMs = null;
+    return transitionTo(null, "auto");
   }
 
   return {
     get targetMs() {
       return targetMs;
     },
-
-    reset() {
-      degradedSamples = 0;
-      healthySamples = 0;
-      return setTarget(null);
+    get mode() {
+      return mode;
     },
-
-    onNetworkStress(severity) {
-      degradedSamples = 0;
-      healthySamples = 0;
-      const desired = severity === "severe" ? highMs : elevatedMs;
-      if (targetMs === null || desired > targetMs) {
-        return setTarget(desired);
-      }
-      return { targetMs, changed: false };
+    get lastActualBufferDelayMs() {
+      return lastActualBufferDelayMs;
     },
-
-    onConnected({ recovered = false } = {}) {
-      degradedSamples = 0;
-      healthySamples = 0;
-      if (!recovered) {
-        return setTarget(null);
-      }
-      // After a recovery settles into "connected", drop immediately from high
-      // stress buffer to elevated so speech drains back to auto within ~4s.
-      if (targetMs !== null && targetMs > elevatedMs) {
-        return setTarget(elevatedMs);
-      }
-      return { targetMs, changed: false };
-    },
-
-    onStatsSample({ lossRate = 0, jitterMs = 0, packetDelta = 0 } = {}) {
-      if (!Number.isFinite(packetDelta) || packetDelta <= 0) {
-        return { targetMs, changed: false };
-      }
-      const loss = Number.isFinite(lossRate) ? Math.max(0, lossRate) : 0;
-      const jitter = Number.isFinite(jitterMs) ? Math.max(0, jitterMs) : 0;
-
-      if (loss >= 0.08 || jitter >= 95) {
-        degradedSamples = 0;
-        healthySamples = 0;
-        return setTarget(highMs);
-      }
-
-      if (loss >= 0.03 || jitter >= 65) {
-        healthySamples = 0;
-        degradedSamples += 1;
-        // Require 2 consecutive degraded samples (~4s) before stepping up from
-        // default auto mode so a single brief mobile jitter blip adds zero lag.
-        if (targetMs === null && degradedSamples < 2) {
-          return { targetMs, changed: false };
-        }
-        degradedSamples = 0;
-        if (targetMs === null || targetMs < elevatedMs) {
-          return setTarget(elevatedMs);
-        }
-        return { targetMs, changed: false };
-      }
-
-      // Healthy OR stable TURN link (very low loss with moderate jitter < 65 ms):
-      // never trap the receiver at elevated/high lag once packets stop dropping.
-      const canRelax = (loss < 0.025 && jitter < 50) || (loss < 0.015 && jitter < 65);
-      if (canRelax) {
-        degradedSamples = 0;
-        if (targetMs === null) {
-          healthySamples = 0;
-          return { targetMs, changed: false };
-        }
-        healthySamples += 1;
-        if (healthySamples >= 2) {
-          healthySamples = 0;
-          if (targetMs > elevatedMs) {
-            return setTarget(elevatedMs);
-          }
-          return setTarget(null);
-        }
-        return { targetMs, changed: false };
-      }
-
-      // Neutral zone: neither escalate nor decay, keep counters calm.
-      degradedSamples = 0;
-      return { targetMs, changed: false };
-    }
+    consumeFlushRequest,
+    onStatsSample,
+    onNetworkStress,
+    onConnected,
+    reset
   };
 }
 
 export function applyJitterBufferTarget(receiver, targetMs) {
-  if (!receiver) return false;
+  if (!receiver || typeof receiver !== "object") return false;
+
   if ("jitterBufferTarget" in receiver) {
-    if (targetMs === null) {
-      try {
-        receiver.jitterBufferTarget = null;
-        return true;
-      } catch {
+    try {
+      receiver.jitterBufferTarget = targetMs === null ? null : Math.max(0, Math.round(targetMs));
+      // Also hint playoutDelayHint when draining to 0 so WebKit/Chromium NetEQ
+      // immediately accelerates playout instead of lingering.
+      if (targetMs === 0 && "playoutDelayHint" in receiver) {
+        try { receiver.playoutDelayHint = 0; } catch {}
+      }
+      return true;
+    } catch {
+      if (targetMs === null) {
         try {
           receiver.jitterBufferTarget = 0;
           return true;
@@ -129,25 +281,23 @@ export function applyJitterBufferTarget(receiver, targetMs) {
           return false;
         }
       }
-    }
-    try {
-      receiver.jitterBufferTarget = targetMs;
-      return true;
-    } catch {
       return false;
     }
   }
+
   if ("playoutDelayHint" in receiver) {
     try {
-      receiver.playoutDelayHint = targetMs === null ? 0 : targetMs / 1000;
+      receiver.playoutDelayHint = targetMs === null ? 0 : Math.max(0, targetMs / 1000);
       return true;
     } catch {
       return false;
     }
   }
+
   return false;
 }
 
 export function formatJitterBufferLabel(targetMs) {
-  return targetMs === null ? "авто" : `${targetMs} мс`;
+  if (targetMs === 0) return "сброс задержки (0 мс)";
+  return targetMs === null ? "авто" : `${Math.round(targetMs)} мс`;
 }

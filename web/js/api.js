@@ -4,8 +4,27 @@ const responseObservers = new Set();
 
 const RETRYABLE_STATUSES = new Set([408, 502, 503, 504]);
 const RETRY_DELAYS_MS = [450, 1100];
+const SLOW_RETRY_DELAYS_MS = [850, 2200];
+let observedSlowNetworkUntil = 0;
+
+export function isSlowNetwork() {
+  try {
+    const conn = typeof navigator !== "undefined" ? navigator.connection : null;
+    if (conn) {
+      const type = String(conn.effectiveType || "").toLowerCase();
+      if (type === "slow-2g" || type === "2g") return true;
+      if (conn.saveData === true) return true;
+      if (Number.isFinite(conn.rtt) && conn.rtt >= 500) return true;
+      if (Number.isFinite(conn.downlink) && conn.downlink > 0 && conn.downlink <= 0.4) return true;
+    }
+  } catch {}
+  return Date.now() < observedSlowNetworkUntil;
+}
 
 function defaultTimeoutMs(method) {
+  if (isSlowNetwork()) {
+    return method === "GET" ? 28_000 : 40_000;
+  }
   return method === "GET" ? 12_000 : 20_000;
 }
 
@@ -48,8 +67,9 @@ export async function api(path, options = {}) {
   const operation = describeApiOperation(path, method);
   const started = Date.now();
   const timeoutMs = typeof options.timeoutMs === "number" ? options.timeoutMs : defaultTimeoutMs(method);
+  const retryDelays = isSlowNetwork() ? SLOW_RETRY_DELAYS_MS : RETRY_DELAYS_MS;
   const maxRetries = canRetryRequest(path, method, options)
-    ? Math.max(0, Math.min(3, typeof options.retries === "number" ? options.retries : RETRY_DELAYS_MS.length))
+    ? Math.max(0, Math.min(3, typeof options.retries === "number" ? options.retries : retryDelays.length))
     : 0;
 
   const { retries: _ignoredRetries, timeoutMs: _ignoredTimeout, ...rawFetchOptions } = options;
@@ -73,7 +93,7 @@ export async function api(path, options = {}) {
     try {
       response = await fetchWithTimeout(path, fetchOptions, timeoutMs);
       if (attempt < maxRetries && RETRYABLE_STATUSES.has(response.status)) {
-        const waitMs = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
+        const waitMs = retryDelays[Math.min(attempt, retryDelays.length - 1)];
         await new Promise((resolve) => setTimeout(resolve, waitMs));
         continue;
       }
@@ -84,19 +104,24 @@ export async function api(path, options = {}) {
       if (attempt >= maxRetries || options.signal?.aborted || (typeof navigator !== "undefined" && navigator.onLine === false)) {
         break;
       }
-      const waitMs = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
+      const waitMs = retryDelays[Math.min(attempt, retryDelays.length - 1)];
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
 
   if (lastNetworkError || !response) {
+    observedSlowNetworkUntil = Date.now() + 90_000;
     const error = lastNetworkError || new Error("Сеть недоступна.");
     logDiagnostic("Сервер", "сбой сети", operation);
     logTraceEvent('Ошибки','API ошибка транспорта',diagnosticErrorName(error),{durationMs:Date.now()-started});
     throw error;
   }
-  logApiResult(operation, response.status, Date.now()-started);
-  logTraceEvent('Сеть','API заголовки получены','',{status:response.status,durationMs:Date.now()-started});
+  const elapsedMs = Date.now() - started;
+  if (elapsedMs >= 2_500) {
+    observedSlowNetworkUntil = Date.now() + 90_000;
+  }
+  logApiResult(operation, response.status, elapsedMs);
+  logTraceEvent('Сеть','API заголовки получены','',{status:response.status,durationMs:elapsedMs});
 
   let payload = null;
   try {

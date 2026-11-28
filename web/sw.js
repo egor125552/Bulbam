@@ -280,7 +280,7 @@ async function openOrFocus(targetUrl) {
 
 // Public application shell only. Never cache authenticated /api endpoints,
 // voice messages, WebSocket traffic, or user data.
-const SHELL_CACHE = "bulbam-shell-4c3cf7f1b489";
+const SHELL_CACHE = "bulbam-shell-785f0fd8b3c8";
 const STATIC_FILES = new Set(["/styles.css", "/canonical-ui.css", "/icon.svg"]);
 
 self.addEventListener("fetch", (event) => {
@@ -290,29 +290,51 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
   if (request.mode === "navigate") {
     event.respondWith((async () => {
-      try {
-        const response = await fetch(request);
+      const cached = await caches.match("/");
+      const networkFetch = fetch(request).then(async (response) => {
         if (response.ok && new URL(response.url).origin === self.location.origin) {
           const cache = await caches.open(SHELL_CACHE);
           event.waitUntil(cache.put("/", response.clone()).catch(() => {}));
         }
         return response;
+      });
+      if (cached && typeof setTimeout === "function") {
+        // On Edge/2G, don't stall startup indefinitely when a cached shell exists;
+        // serve cached HTML after 2.5s while keeping background cache refresh alive.
+        let timer = null;
+        try {
+          const race = await Promise.race([
+            networkFetch,
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(null), 2_500);
+            })
+          ]);
+          if (timer !== null) clearTimeout(timer);
+          if (race) return race;
+          event.waitUntil(networkFetch.catch(() => {}));
+          return cached;
+        } catch {
+          if (timer !== null) clearTimeout(timer);
+          return cached;
+        }
+      }
+      try {
+        return await networkFetch;
       } catch (error) {
-        const cached = await caches.match("/");
         if (cached) return cached;
         throw error;
       }
     })());
     return;
   }
-  // A content-hashed bundle cannot go stale; serve it directly from cache.
-  if (/^\/boot\.[a-f0-9]{12}\.js$/.test(url.pathname)) {
+  // Content-hashed bundles cannot go stale; serve them directly from cache.
+  if (/^\/boot\.[a-f0-9]{12}\.js$/.test(url.pathname) || /^\/be\.[a-f0-9]{12}\.js$/.test(url.pathname)) {
     event.respondWith((async () => {
       const cache = await caches.open(SHELL_CACHE);
       const cached = await cache.match(request);
       if (cached) return cached;
       const response = await fetch(request);
-      const contentType = response.headers.get("content-type") || "";
+      const contentType = response.headers?.get?.("content-type") || "";
       if (response.ok && /javascript|ecmascript/i.test(contentType)) {
         void cache.put(request, response.clone()).catch(() => {});
       }

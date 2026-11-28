@@ -376,6 +376,11 @@ export async function refreshOwnerUsers({ announceSummary = false, fromRealtime 
 
   refreshing = true;
   refreshQueued = false;
+  const list = document.querySelector("#owner-users-list");
+  list?.setAttribute("aria-busy", "true");
+  if (!lastUsers.length) {
+    setStatusText("Загрузка пользователей…");
+  }
   try {
     const result = await api("/api/v1/owner/users");
     const users = Array.isArray(result.users) ? result.users : [];
@@ -385,7 +390,7 @@ export async function refreshOwnerUsers({ announceSummary = false, fromRealtime 
     const onlineCount = users.filter((u) => u.online).length;
     const summary = `${translateText("Пользователей")}: ${users.length} · ${translateText("в сети")}: ${onlineCount}.`;
     const status = document.querySelector("#owner-control-status");
-    if (status && (!status.textContent || announceSummary)) {
+    if (status && (!status.textContent || status.textContent === translateText("Загрузка пользователей…") || announceSummary)) {
       status.textContent = summary;
     }
     if (announceSummary) announce(summary);
@@ -394,6 +399,7 @@ export async function refreshOwnerUsers({ announceSummary = false, fromRealtime 
       speak: announceSummary
     });
   } finally {
+    list?.removeAttribute("aria-busy");
     refreshing = false;
     if (refreshQueued) {
       refreshQueued = false;
@@ -411,17 +417,25 @@ export function setupOwnerControl() {
     const panel = document.querySelector("#owner-control-panel");
     const authorized = isOwnerAccount();
     if (panel) panel.hidden = !authorized;
-    if (authorized) {
-      void refreshOwnerUsers();
-    } else {
+    if (!authorized) {
       lastUsers = [];
       lastRefreshCompletedAt = 0;
       document.querySelector("#owner-users-list")?.replaceChildren();
     }
   });
 
+  window.addEventListener("bulbam:settings-screen-opened", (event) => {
+    if (event.detail?.id === "diagnostics" && isOwnerAccount()) {
+      void refreshOwnerUsers();
+    }
+  });
+
   window.addEventListener("bulbam:owner-users-updated", () => {
-    if (isOwnerAccount()) void refreshOwnerUsers({ fromRealtime: true });
+    const dialog = document.querySelector("#settings-dialog");
+    const screen = document.querySelector('[data-settings-screen="diagnostics"]');
+    if (isOwnerAccount() && dialog?.open && screen && !screen.hidden) {
+      void refreshOwnerUsers({ fromRealtime: true });
+    }
   });
 
   window.addEventListener("bulbam:language-changed", () => {

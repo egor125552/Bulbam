@@ -220,7 +220,6 @@ async function redeemOwnerLoginTokenIfPresent() {
     const hint = document.querySelector("#auth-session-note");
     if (hint) hint.hidden = true;
     announce(`Вы вошли как ${result.account.displayName}.`);
-    await loadSessions({ quiet: true });
     return true;
   } catch (error) {
     showSignedOut();
@@ -245,7 +244,6 @@ export async function loadCurrentAccount({ quiet = false } = {}) {
     showSignedIn(result.account, result.session);
     rememberUsername(result.account);
     if (!quiet) announce(`Вы вошли как ${result.account.displayName}.`);
-    await loadSessions({ quiet: true });
   } catch (error) {
     if (error.status === 401) {
       clearAuthCheckProblem();
@@ -359,7 +357,6 @@ async function register(event) {
     scheduleOptionalNameSetup(result.recoveryCodes);
     showRecoveryCodes(result.recoveryCodes);
     window.dispatchEvent(new CustomEvent("bulbam:registered", { detail: { account: result.account } }));
-    await loadSessions({ quiet: true });
   } catch (error) {
     announce(`Регистрация не удалась: ${error.message}`);
   } finally {
@@ -391,7 +388,6 @@ async function login(event) {
     const hint = document.querySelector("#auth-session-note");
     if (hint) hint.hidden = true;
     announce(`Вы вошли как ${result.account.displayName}.`);
-    await loadSessions({ quiet: true });
   } catch (error) {
     announce(`Войти не удалось: ${error.message}`);
   } finally {
@@ -449,7 +445,6 @@ async function recoverWithCode(event) {
     const pasteStatus = document.querySelector("#recovery-code-paste-status");
     if (pasteStatus) pasteStatus.textContent = "";
     showRecoveryCodes(result.recoveryCodes, { afterRecovery: true });
-    await loadSessions({ quiet: true });
   } catch (error) {
     announce(`Не удалось восстановить аккаунт: ${error.message}`);
   } finally {

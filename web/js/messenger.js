@@ -20,8 +20,14 @@ import {
 
 let account = null;
 let chats = [];
+let chatsLoadState = "idle"; // "idle" | "loading" | "ready" | "error"
+let chatsLoadError = "";
 let selectedChat = null;
 let messages = [];
+let messagesLoadState = "idle"; // "idle" | "loading" | "ready" | "error"
+let messagesLoadError = "";
+let messagesLoadRequestId = 0;
+const messagesCacheByChat = new Map();
 let searchTimer = null;
 let unsubscribeRealtime = null;
 let pollTimer = null;
@@ -33,6 +39,7 @@ let groupSelected=new Set();
 let groupEditorMode='create';
 let groupEditorConversation=null;
 let groupSearchTimer=null;
+let groupSearchLoading=false;
 let replyTarget = null;
 let editTarget = null;
 let actionMessage = null;
@@ -40,6 +47,36 @@ let actionReturnFocus = null;
 let forwardSourceMessage = null;
 let favoritesItems = [];
 let highlightTimer = null;
+
+function chatsCacheKey(userId) {
+  return `bulbam.chats.cache.v1.${userId}`;
+}
+
+function readCachedChats(userId) {
+  if (!userId) return [];
+  try {
+    const raw = sessionStorage.getItem(chatsCacheKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedChats(userId, list) {
+  if (!userId) return;
+  try {
+    sessionStorage.setItem(chatsCacheKey(userId), JSON.stringify(Array.isArray(list) ? list : []));
+  } catch {}
+}
+
+function clearCachedChats(userId) {
+  if (!userId) return;
+  try {
+    sessionStorage.removeItem(chatsCacheKey(userId));
+  } catch {}
+}
 
 const REACTION_CHOICES = [
   { emoji: "👍", label: "Нравится" },
@@ -125,13 +162,22 @@ export async function refreshChatsAfterExternalMessage() {
 }
 
 async function switchAccount(nextAccount) {
+  const previousUserId = account?.userId ?? null;
   generation += 1;
+  messagesLoadRequestId += 1;
   account = nextAccount;
   logTraceEvent('Навигация','смена пользователя','',{active:Boolean(nextAccount)});
+  if (!nextAccount && previousUserId) {
+    clearCachedChats(previousUserId);
+  }
   chats = [];
+  chatsLoadError = "";
+  messagesCacheByChat.clear();
   presenceByUserId.clear();
   selectedChat = null;
   messages = [];
+  messagesLoadState = "idle";
+  messagesLoadError = "";
   resetVoicePlayers();
   resetFileMedia();
   stopRealtime();
@@ -149,12 +195,27 @@ async function switchAccount(nextAccount) {
   document.querySelector('#forward-dialog')?.close?.();
   document.querySelector('#favorites-dialog')?.close?.();
   groupCandidates.clear();groupSelected.clear();
+  groupSearchLoading = false;
+
+  if (!account) {
+    chatsLoadState = "idle";
+    renderChats();
+    renderConversation();
+    if (jumpButton) jumpButton.hidden = true;
+    window.dispatchEvent(new CustomEvent("bulbam:chat-changed", { detail: { chat: null } }));
+    return;
+  }
+
+  const cachedChats = readCachedChats(account.userId);
+  if (cachedChats.length) {
+    chats = cachedChats;
+  }
+  chatsLoadState = "loading";
   renderChats();
   renderConversation();
   if (jumpButton) jumpButton.hidden = true;
   window.dispatchEvent(new CustomEvent("bulbam:chat-changed", { detail: { chat: null } }));
 
-  if (!account) return;
   const currentGeneration = generation;
   await loadChats({ quiet: true });
   if (generation !== currentGeneration) return;
@@ -190,12 +251,26 @@ function scheduleUserSearch() {
 }
 
 async function searchUsers(query) {
+  elements.userSearchResults.setAttribute("aria-busy", "true");
+  elements.userSearchResults.replaceChildren();
+  const loadingItem = document.createElement("li");
+  loadingItem.className = "loading-state-text";
+  loadingItem.setAttribute("role", "status");
+  loadingItem.textContent = translateText("Поиск пользователей…");
+  elements.userSearchResults.append(loadingItem);
   try {
     const result = await api(`/api/v1/users/search?q=${encodeURIComponent(query)}`);
     if (elements.userSearchInput.value.trim() !== query) return;
+    elements.userSearchResults.removeAttribute("aria-busy");
     renderUserResults(result.users ?? []);
   } catch (error) {
+    if (elements.userSearchInput.value.trim() !== query) return;
+    elements.userSearchResults.removeAttribute("aria-busy");
     elements.userSearchResults.replaceChildren();
+    const item = document.createElement("li");
+    item.setAttribute("role", "status");
+    item.textContent = `${translateText("Поиск не удался")}: ${error.message}`;
+    elements.userSearchResults.append(item);
     announce(`Поиск не удался: ${error.message}`);
   }
 }
@@ -248,15 +323,32 @@ async function openDirectChat(user) {
 
 async function loadChats({ quiet = false } = {}) {
   if (!account) return;
+  const currentGeneration = generation;
+  const currentUserId = account.userId;
+  chatsLoadState = "loading";
+  chatsLoadError = "";
+  if (!chats.length) renderChats();
+  else elements.chatList.setAttribute("aria-busy", "true");
   try {
     const result = await api("/api/v1/chats");
+    if (generation !== currentGeneration || account?.userId !== currentUserId) return;
     chats = result.chats ?? [];
+    chatsLoadState = "ready";
+    chatsLoadError = "";
+    writeCachedChats(currentUserId, chats);
     logTraceEvent('Сервер','список чатов получен','',{count:chats.length});
     if (selectedChat) {
       selectedChat = chats.find((chat) => chat.conversationId === selectedChat.conversationId) ?? selectedChat;
     }
     renderChats();
+    if (document.querySelector("#forward-dialog")?.open) {
+      renderForwardChatList();
+    }
   } catch (error) {
+    if (generation !== currentGeneration || account?.userId !== currentUserId) return;
+    chatsLoadState = chats.length ? "ready" : "error";
+    chatsLoadError = error.message;
+    renderChats();
     if (!quiet) announce(`Не удалось загрузить чаты: ${error.message}`);
   }
 }
@@ -264,9 +356,41 @@ async function loadChats({ quiet = false } = {}) {
 function renderChats() {
   const focusedChatId = document.activeElement?.closest?.(".chat-item")?.dataset.conversationId;
   elements.chatList.replaceChildren();
-  if (!account) return;
+  if (!account) {
+    elements.chatList.removeAttribute("aria-busy");
+    return;
+  }
+  if (chatsLoadState === "loading") {
+    elements.chatList.setAttribute("aria-busy", "true");
+  } else {
+    elements.chatList.removeAttribute("aria-busy");
+  }
 
   if (!chats.length) {
+    if (chatsLoadState === "loading") {
+      const loading = document.createElement("p");
+      loading.className = "chat-list-empty loading-state-text";
+      loading.setAttribute("role", "status");
+      loading.textContent = translateText("Загрузка чатов…");
+      elements.chatList.append(loading);
+      return;
+    }
+    if (chatsLoadState === "error") {
+      const wrap = document.createElement("div");
+      wrap.className = "chat-list-empty loading-state-error";
+      const message = document.createElement("p");
+      message.setAttribute("role", "status");
+      message.textContent = chatsLoadError
+        ? `${translateText("Не удалось загрузить чаты")}: ${chatsLoadError}`
+        : translateText("Не удалось загрузить чаты.");
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = translateText("Повторить");
+      retry.addEventListener("click", () => void loadChats({ quiet: false }));
+      wrap.append(message, retry);
+      elements.chatList.append(wrap);
+      return;
+    }
     const empty = document.createElement("p");
     empty.className = "chat-list-empty";
     empty.textContent = translateText("Здесь будут ваши переписки. Нажмите «Новый чат», чтобы найти человека.");
@@ -329,34 +453,52 @@ async function selectChat(chat, { focusHeading = false } = {}) {
   clearReplyTarget();
   clearEditTarget();
   if (jumpButton) jumpButton.hidden = true;
-  messages = [];
+  const cached = messagesCacheByChat.get(chat.conversationId);
+  messages = Array.isArray(cached) ? [...cached] : [];
+  messagesLoadState = "loading";
+  messagesLoadError = "";
   resetVoicePlayers();
   resetFileMedia();
   renderChats();
   renderConversation();
   window.dispatchEvent(new CustomEvent("bulbam:chat-changed", { detail: { chat } }));
-  await loadMessages({ quiet: false });
   if (focusHeading) elements.conversationTitle.focus();
+  await loadMessages({ quiet: false });
 }
 
 async function loadMessages({ quiet = false } = {}) {
   if (!account || !selectedChat) return;
   const conversationId = selectedChat.conversationId;
+  const requestId = ++messagesLoadRequestId;
+  messagesLoadState = "loading";
+  messagesLoadError = "";
+  if (!messages.length) {
+    renderMessages();
+  } else {
+    elements.messageList.setAttribute("aria-busy", "true");
+  }
   try {
     const result = await api(`/api/v1/chats/${conversationId}/messages`);
-    if (!selectedChat || selectedChat.conversationId !== conversationId) return;
+    if (!selectedChat || selectedChat.conversationId !== conversationId || requestId !== messagesLoadRequestId) return;
     const serverMessages = result.messages ?? [];
+    messagesCacheByChat.set(conversationId, serverMessages);
     logTraceEvent('Сервер','история чата загружена','',{messages:serverMessages.length});
     const pending = messages.filter((message) => message.localState);
-    messages = serverMessages;
+    messages = [...serverMessages];
     for (const local of pending) {
       if (!messages.some((message) => message.clientMessageId === local.clientMessageId)) {
         messages.push(local);
       }
     }
+    messagesLoadState = "ready";
+    messagesLoadError = "";
     renderMessages({ preserveVoicePlayback: true });
     void acknowledgeIncomingMessages(conversationId, serverMessages);
   } catch (error) {
+    if (!selectedChat || selectedChat.conversationId !== conversationId || requestId !== messagesLoadRequestId) return;
+    messagesLoadState = messages.length ? "ready" : "error";
+    messagesLoadError = error.message;
+    renderMessages({ preserveVoicePlayback: true });
     if (!quiet) announce(`Не удалось загрузить сообщения: ${error.message}`);
   }
 }
@@ -441,9 +583,44 @@ function renderMessages({ preserveVoicePlayback = false, scrollToBottom = false 
   if (readingMode === "table") list.setAttribute("role", "presentation");
   else list.removeAttribute("role");
 
-  if (!selectedChat) return;
+  if (!selectedChat) {
+    list.removeAttribute("aria-busy");
+    return;
+  }
+
+  if (messagesLoadState === "loading") {
+    list.setAttribute("aria-busy", "true");
+  } else {
+    list.removeAttribute("aria-busy");
+  }
 
   if (!messages.length) {
+    if (messagesLoadState === "loading") {
+      const item = document.createElement("li");
+      item.className = "message-empty loading-state-text";
+      item.setAttribute("role", "status");
+      item.textContent = translateText("Загрузка сообщений…");
+      list.append(item);
+      if (jumpButton) jumpButton.hidden = true;
+      return;
+    }
+    if (messagesLoadState === "error") {
+      const item = document.createElement("li");
+      item.className = "message-empty loading-state-error";
+      const text = document.createElement("p");
+      text.setAttribute("role", "status");
+      text.textContent = messagesLoadError
+        ? `${translateText("Не удалось загрузить сообщения")}: ${messagesLoadError}`
+        : translateText("Не удалось загрузить сообщения.");
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = translateText("Повторить");
+      retry.addEventListener("click", () => void loadMessages({ quiet: false }));
+      item.append(text, retry);
+      list.append(item);
+      if (jumpButton) jumpButton.hidden = true;
+      return;
+    }
     const item = document.createElement("li");
     item.className = "message-empty";
     item.textContent = translateText("Здесь пока нет сообщений. Напишите что-нибудь или запишите голосовое.");
@@ -1261,6 +1438,8 @@ function openGroupEditor(mode){
 }
 
 async function searchGroupUsers(query){
+  groupSearchLoading=true;
+  renderGroupChoices();
   try{
     const result=await api(`/api/v1/users/search?q=${encodeURIComponent(query)}`);
     if(document.querySelector('#group-user-search').value.trim()!==query)return;
@@ -1269,8 +1448,13 @@ async function searchGroupUsers(query){
       if(groupEditorMode==='add'&&(selectedChat?.members??[]).some(m=>m.userId===user.userId))continue;
       groupCandidates.set(user.userId,user);
     }
+    groupSearchLoading=false;
     renderGroupChoices();
-  }catch(error){document.querySelector('#group-editor-status').textContent=`Поиск не удался: ${error.message}`;}
+  }catch(error){
+    groupSearchLoading=false;
+    renderGroupChoices();
+    document.querySelector('#group-editor-status').textContent=`Поиск не удался: ${error.message}`;
+  }
 }
 
 function renderGroupChoices(){
@@ -1288,6 +1472,8 @@ function renderGroupChoices(){
     li.append(button);picked.append(li);
   }
   const list=document.querySelector('#group-user-results');list.replaceChildren();
+  if(groupSearchLoading)list.setAttribute('aria-busy','true');
+  else list.removeAttribute('aria-busy');
   const q=document.querySelector('#group-user-search').value.trim().toLocaleLowerCase();
   const users=[...groupCandidates.values()].filter(user=>!q||`${user.displayName} ${user.username}`.toLocaleLowerCase().includes(q));
   for(const user of users){
@@ -1298,7 +1484,16 @@ function renderGroupChoices(){
     button.addEventListener('click',()=>{if(groupSelected.has(user.userId))groupSelected.delete(user.userId);else groupSelected.add(user.userId);renderGroupChoices();});
     li.append(button);list.append(li);
   }
-  if(!users.length){const li=document.createElement('li');li.textContent='Совпадений нет. Найдите человека по имени.';list.append(li);}
+  if(!users.length){
+    const li=document.createElement('li');
+    if(groupSearchLoading){
+      li.setAttribute('role','status');
+      li.textContent=translateText('Поиск пользователей…');
+    } else {
+      li.textContent=translateText('Совпадений нет. Найдите человека по имени.');
+    }
+    list.append(li);
+  }
 }
 
 async function saveGroup(event){
@@ -1340,7 +1535,15 @@ async function openGroupMembers(){
   document.querySelector('#group-members-presence').textContent=groupPresenceLabel(selectedChat);
   document.querySelector('#group-members-add').hidden=selectedChat.ownerUserId!==account?.userId;
   const list=document.querySelector('#group-members-list');list.replaceChildren();
-  renderGroupMembersList(list);
+  list.setAttribute('aria-busy','true');
+  if((selectedChat.members??[]).length){
+    renderGroupMembersList(list);
+  } else {
+    const loading=document.createElement('li');
+    loading.setAttribute('role','status');
+    loading.textContent=translateText('Загрузка участников…');
+    list.append(loading);
+  }
   dialog.showModal();
   try{
     const response=await api(`/api/v1/chats/${id}/members`);
@@ -1349,6 +1552,7 @@ async function openGroupMembers(){
     updatePeerPresence();
     renderGroupMembersList(list);
   }catch{ /* Cached list remains visible offline. */ }
+  finally{ list.removeAttribute('aria-busy'); }
 }
 
 function renderGroupMembersList(list){
@@ -1883,7 +2087,12 @@ function renderForwardChatList() {
   });
   if (!visibleChats.length) {
     const li = document.createElement("li");
-    li.textContent = translateText("Чаты не найдены.");
+    if (chatsLoadState === "loading" && !chats.length) {
+      li.setAttribute("role", "status");
+      li.textContent = translateText("Загрузка чатов…");
+    } else {
+      li.textContent = translateText("Чаты не найдены.");
+    }
     list.append(li);
     return;
   }
@@ -1950,6 +2159,7 @@ async function loadFavoritesIntoDialog() {
   const list = document.querySelector("#favorites-list");
   const status = document.querySelector("#favorites-dialog-status");
   if (!list || !status) return;
+  list.setAttribute("aria-busy", "true");
   status.textContent = translateText("Загружаю избранное…");
   list.replaceChildren();
   try {
@@ -1958,6 +2168,15 @@ async function loadFavoritesIntoDialog() {
     renderFavoritesList();
   } catch (error) {
     status.textContent = `${translateText("Не удалось загрузить избранное")}: ${error.message}`;
+    const li = document.createElement("li");
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = translateText("Повторить");
+    retry.addEventListener("click", () => void loadFavoritesIntoDialog());
+    li.append(retry);
+    list.append(li);
+  } finally {
+    list.removeAttribute("aria-busy");
   }
 }
 

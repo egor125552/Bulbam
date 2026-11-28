@@ -1,19 +1,37 @@
 import {logDiagnostic, logTraceEvent, diagnosticErrorName} from "./diagnostics-log.js";
-import { api } from "./api.js";
+import { api, isSlowNetwork } from "./api.js";
 import { announce, elements, getCurrentAccount } from "./ui.js";
 
 let registrationPromise = null;
 let config = null;
 let pushActive = false;
 let foregroundTimer = null;
+let deferredPushTimer = null;
 
 export function setupPushNotifications() {
   elements.pushEnableButton.addEventListener("click", () => void enablePush());
   elements.pushDisableButton.addEventListener("click", () => void disablePush());
 
-  window.addEventListener("bulbam:account-changed", () => {
-    logDiagnostic('Сеть','настройки уведомлений обновляются');
-    void refreshPushState();
+  window.addEventListener("bulbam:account-changed", (event) => {
+    clearTimeout(deferredPushTimer);
+    deferredPushTimer = null;
+    if (!event.detail?.account) {
+      void refreshPushState();
+      return;
+    }
+    logDiagnostic('Сеть','настройки уведомлений запланированы');
+    deferredPushTimer = setTimeout(() => {
+      deferredPushTimer = null;
+      void refreshPushState();
+    }, isSlowNetwork() ? 3_200 : 1_200);
+  });
+
+  window.addEventListener("bulbam:settings-screen-opened", (event) => {
+    if (event.detail?.id === "notifications" && getCurrentAccount()) {
+      clearTimeout(deferredPushTimer);
+      deferredPushTimer = null;
+      void refreshPushState();
+    }
   });
 
   document.addEventListener("visibilitychange", () => {

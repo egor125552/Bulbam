@@ -1,5 +1,6 @@
-import { be } from "./locales/be.js";
+import * as beLocale from "./locales/be.js";
 
+const be = beLocale.be;
 const KEY="bulbam.interface.language";
 const supported=new Set(["ru","be"]);
 const originalStrings=new WeakMap();
@@ -7,6 +8,16 @@ const originalAttributes=new WeakMap();
 let inverseCache=null;
 let prefixTranslationsCache=null;
 let templateTranslationsCache=null;
+
+function resetLocaleCaches(){
+  inverseCache=null;
+  prefixTranslationsCache=null;
+  templateTranslationsCache=null;
+}
+
+function isBelarusianReady(){
+  return typeof beLocale.isBelarusianLoaded !== "function" || beLocale.isBelarusianLoaded();
+}
 
 function getInverse(){
   if(!inverseCache)inverseCache=new Map(Object.entries(be).map(([from,to])=>[to,from]));
@@ -181,6 +192,18 @@ export function setLanguage(next){
   void syncServiceWorkerLocale(next);
   for(const select of [document.querySelector("#settings-language"),document.querySelector("#welcome-language"),document.querySelector("#auth-language")]){
     if(select)select.value=next;
+  }
+  if(next==="be" && !isBelarusianReady() && typeof beLocale.loadBelarusianLocale==="function"){
+    void beLocale.loadBelarusianLocale().then(()=>{
+      if(current!=="be")return;
+      resetLocaleCaches();
+      translateSubtree(document.body);
+      syncObserver();
+      window.dispatchEvent(new CustomEvent("bulbam:language-changed",{detail:{language:current}}));
+    }).catch(()=>{});
+    syncObserver();
+    window.dispatchEvent(new CustomEvent("bulbam:language-changed",{detail:{language:next}}));
+    return;
   }
   if(next==="be" || previous==="be"){
     translateSubtree(document.body);

@@ -12,7 +12,8 @@ import { matchesCallResponse, createRequestEpoch } from "./call-request-guards.j
 import { explainMicrophoneError } from "./microphone-permissions.js";
 import { classifyIceCandidate } from "./call-recovery-utils.js";
 import { describeCallDiagnostics, selectedCallRoute, formatCallDuration, turnAvailable, isTemporaryTurnOnly, setTemporaryTurnOnly, callIcePolicy } from "./call-monitor.js";
-import { api } from "./api.js";
+import { api, isSlowNetwork } from "./api.js";
+import { getCallSettings } from "./call-settings.js";
 import {
   applySelectedAudioProfileToTrack,
   getSelectedAudioProfile,
@@ -27,7 +28,8 @@ import { computeCallPollingIntervals } from "./call-polling-policy.js";
 import {
   stepAdaptiveBitrateWithStats,
   markBitrateNetworkRecovered,
-  stopAdaptiveBitrate
+  stopAdaptiveBitrate,
+  getAdaptiveBitrateSnapshot
 } from "./call-bitrate-controller.js";
 import {
   createJitterBufferController,
@@ -186,6 +188,12 @@ function ensureRemoteAudioPlaying() {
 const networkRestoration = createCallNetworkRestoration(({ reason, freshNetwork }) => {
   if (freshNetwork) recoveryGate.reset();
   if (!currentCall || currentCall.status !== "accepted" || recoveryPending) return;
+  if (!getCallSettings().autoRecovery) {
+    elements.callResumeButton.hidden = false;
+    elements.callResumeButton.textContent = "Восстановить звук";
+    setCallStatus("Сеть изменилась. Автовосстановление выключено — нажмите «Восстановить звук».");
+    return;
+  }
   networkRecoveryActive = true;
   logCallEvent("восстановление", freshNetwork ? "сеть вернулась" : "маршрут изменился");
   if (isGroupCall(currentCall)) {
@@ -214,7 +222,7 @@ function onNetworkAvailable(reason) {
 const DISCONNECT_RECOVERY_GRACE_MS = 3_500;
 // Mobile ICE/TURN negotiation may take longer than 7 seconds after a radio handover.
 const RECOVERY_WATCHDOG_MS = 12_000;
-const QUALITY_SAMPLE_MS = 2_000;
+const QUALITY_SAMPLE_MS = 1_000;
 const FALLBACK_ICE_SERVERS = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 const ICE_CANDIDATE_POOL_SIZE = 4;
 const ICE_CACHE_TTL_MS = 180_000;
@@ -231,6 +239,12 @@ const INITIAL_CONNECTION_GRACE_MS = 4_000;
 const MISSING_RELAY_RECOVERY_MS = 2_500;
 const initialConnectionWatchdog = createCallConnectionWatchdog((callId) => {
   if (currentCall?.callId !== callId || currentCall.status !== "accepted" || isPeerConnected()) return;
+  if (!getCallSettings().autoRecovery) {
+    elements.callResumeButton.hidden = false;
+    elements.callResumeButton.textContent = "Восстановить звук";
+    setCallStatus("Соединение не установилось. Автовосстановление выключено — нажмите «Восстановить звук».");
+    return;
+  }
   // On slow mobile links, TURN relay gathering or an in-flight offer may still be
   // progressing at 5.5s. Give one short grace extension before restarting ICE.
   if (!watchdogExtended && (peerConnection?.iceGatheringState === "gathering" || restartInFlight)) {
@@ -238,6 +252,7 @@ const initialConnectionWatchdog = createCallConnectionWatchdog((callId) => {
     logCallEvent("ожидание подключения", "сбор ICE ещё идёт");
     setTimeout(() => {
       if (currentCall?.callId !== callId || currentCall.status !== "accepted" || isPeerConnected()) return;
+      if (!getCallSettings().autoRecovery) return;
       logCallEvent("таймер подключения истёк", "9.5 s");
       setCallStatus("Соединение зависло. Автоматически восстанавливаю аудио…");
       void recoverCallConnection({ hard: false, reason: "initial-connection-timeout" });
@@ -284,6 +299,26 @@ export function setupCalls() {
   elements.callRemoteAudio?.addEventListener?.("pause", () => {
     if (!currentCall || remoteAudioStopping || !elements.callRemoteAudio?.srcObject) return;
     void Promise.resolve().then(() => elements.callRemoteAudio.play()).catch(() => {});
+  });
+  window.addEventListener("bulbam:call-settings-changed", (event) => {
+    const settings = event.detail?.settings ?? getCallSettings();
+    const profileId = getSelectedAudioProfile().id;
+    const senders = [];
+    const primarySender = peerConnection?.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
+    if (primarySender) senders.push(primarySender);
+    for (const entry of groupPeers.values()) {
+      const s = entry.pc?.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
+      if (s) senders.push(s);
+    }
+    for (const sender of senders) {
+      void tuneAudioSender(sender, profileId, {
+        preserveCurrent: true,
+        enabled: settings.smartAutoBitrate
+      });
+    }
+    if (!settings.autoDelayDrain && peerConnection && jitterController.mode === "drain") {
+      applyJitterBufferToPeer(peerConnection, jitterController.reset());
+    }
   });
   elements.callStartButton.addEventListener("click", () => {
     prepareRingback();
@@ -444,7 +479,7 @@ function scheduleBackgroundIcePrefetch() {
     if (!account || currentCall || lastIceServers) return;
     if (typeof navigator !== "undefined" && navigator.onLine === false) return;
     void prefetchIceServers();
-  }, 1_500);
+  }, isSlowNetwork() ? 4_500 : 1_500);
 }
 
 async function handleVisibleCallPush(data) {
@@ -2028,13 +2063,13 @@ function bindPeerConnectionListeners(pc, discoveredCandidateTypes, profileSessio
       // Fast recovery when TURN is configured but yielded 0 relay candidates
       // (e.g. expired credentials or transient UDP drop): give direct P2P 2.5s,
       // then refresh TURN credentials and restart ICE automatically instead of waiting.
-      if (currentCall?.status === "accepted" && hasTurnRelay() && !relayCandidateSeen && !isPeerConnected()) {
+      if (currentCall?.status === "accepted" && hasTurnRelay() && !relayCandidateSeen && !isPeerConnected() && getCallSettings().autoRecovery) {
         clearTimeout(missingRelayRecoveryTimer);
         const targetCallId = currentCall.callId;
         missingRelayRecoveryTimer = setTimeout(() => {
           missingRelayRecoveryTimer = null;
           if (currentCall?.callId !== targetCallId || peerConnection !== pc || currentCall.status !== "accepted") return;
-          if (isPeerConnected() || relayCandidateSeen) return;
+          if (isPeerConnected() || relayCandidateSeen || !getCallSettings().autoRecovery) return;
           logCallEvent("TURN не дал relay", "быстрый перезапуск с обновлением TURN");
           void recoverCallConnection({ hard: false, reason: "missing-turn-relay" });
         }, MISSING_RELAY_RECOVERY_MS);
@@ -2316,15 +2351,27 @@ function handlePeerConnectionState(pc) {
 
   if (pc.connectionState === "disconnected") {
     raiseJitterBufferForNetworkStress(pc, "degraded");
-    setCallStatus("Связь нестабильна. Ненадолго увеличиваю аудиобуфер и удерживаю разговор…");
-    scheduleAutomaticRecovery(pc, "connection-disconnected");
+    if (getCallSettings().autoRecovery) {
+      setCallStatus("Связь нестабильна. Ненадолго увеличиваю аудиобуфер и удерживаю разговор…");
+      scheduleAutomaticRecovery(pc, "connection-disconnected");
+    } else {
+      elements.callResumeButton.hidden = false;
+      elements.callResumeButton.textContent = "Восстановить звук";
+      setCallStatus("Связь нестабильна. Автовосстановление выключено в настройках.");
+    }
     return;
   }
 
   if (pc.connectionState === "failed") {
     raiseJitterBufferForNetworkStress(pc, "severe");
-    setCallStatus("Связь пропала. Автоматически восстанавливаю аудио через новый сетевой маршрут…");
-    void recoverCallConnection({ hard: false, reason: "connection-failed" });
+    if (getCallSettings().autoRecovery) {
+      setCallStatus("Связь пропала. Автоматически восстанавливаю аудио через новый сетевой маршрут…");
+      void recoverCallConnection({ hard: false, reason: "connection-failed" });
+    } else {
+      elements.callResumeButton.hidden = false;
+      elements.callResumeButton.textContent = "Восстановить звук";
+      setCallStatus("Связь пропала. Автовосстановление выключено — нажмите «Восстановить звук».");
+    }
   }
 }
 
@@ -2338,19 +2385,21 @@ function handleIceConnectionState(pc) {
   syncCallPollingCadence();
   if (pc.iceConnectionState === "disconnected") {
     raiseJitterBufferForNetworkStress(pc, "degraded");
-    scheduleAutomaticRecovery(pc, "ice-disconnected");
+    if (getCallSettings().autoRecovery) scheduleAutomaticRecovery(pc, "ice-disconnected");
   } else if (pc.iceConnectionState === "failed") {
     raiseJitterBufferForNetworkStress(pc, "severe");
-    void recoverCallConnection({ hard: false, reason: "ice-failed" });
+    if (getCallSettings().autoRecovery) void recoverCallConnection({ hard: false, reason: "ice-failed" });
   }
 }
 
 function scheduleAutomaticRecovery(pc, reason) {
+  if (!getCallSettings().autoRecovery) return;
   if (disconnectRecoveryTimer || restartInFlight || recoveryPending) return;
   if (!currentCall || currentCall.status !== "accepted") return;
   disconnectRecoveryTimer = setTimeout(() => {
     disconnectRecoveryTimer = null;
     if (peerConnection !== pc || !currentCall || currentCall.status !== "accepted") return;
+    if (!getCallSettings().autoRecovery) return;
     const stillDisconnected = pc.connectionState === "disconnected" ||
       pc.connectionState === "failed" ||
       pc.iceConnectionState === "disconnected" ||
@@ -2480,49 +2529,126 @@ function stopQualityMonitoring() {
 async function sampleInboundAudioQuality(pc) {
   if (peerConnection !== pc || pc.connectionState !== "connected" || typeof pc.getStats !== "function") return;
   try {
+    const settings = getCallSettings();
     const stats = await pc.getStats();
     const audioSender = pc.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
     if (audioSender) {
-      void stepAdaptiveBitrateWithStats(audioSender, getSelectedAudioProfile(), stats);
-    }
-    if (peerConnection === pc && currentCall) {
-      elements.callDiagnosticsText.textContent = describeCallDiagnostics(pc, stats);
-      const selected = selectedCallRoute(stats);
-      if (selected !== lastSelectedCallRoute && selected !== "определяется") {
-        lastSelectedCallRoute = selected;
-        logCallEvent("проверка качества", selected === "через TURN-сервер" ? "маршрут turn" : "маршрут прямой");
-      }
+      await stepAdaptiveBitrateWithStats(audioSender, getSelectedAudioProfile(), stats, {
+        enabled: settings.smartAutoBitrate
+      });
     }
     let inbound = null;
     stats.forEach((report) => {
       const kind = report.kind ?? report.mediaType;
       if (!inbound && report.type === "inbound-rtp" && kind === "audio" && !report.isRemote) inbound = report;
     });
-    if (!inbound) return;
 
-    const current = {
-      id: inbound.id,
-      packetsReceived: Number(inbound.packetsReceived) || 0,
-      packetsLost: Number(inbound.packetsLost) || 0,
-      jitterMs: Math.max(0, (Number(inbound.jitter) || 0) * 1000)
-    };
-    const previous = lastInboundAudioStats;
-    lastInboundAudioStats = current;
-    if (!previous || previous.id !== current.id) return;
+    let actualBufferDelayMs = null;
+    if (inbound) {
+      const current = {
+        id: inbound.id,
+        packetsReceived: Number(inbound.packetsReceived) || 0,
+        packetsLost: Number(inbound.packetsLost) || 0,
+        jitterMs: Math.max(0, (Number(inbound.jitter) || 0) * 1000),
+        jitterBufferDelay: Number.isFinite(Number(inbound.jitterBufferDelay)) ? Number(inbound.jitterBufferDelay) : null,
+        jitterBufferEmittedCount: Number.isFinite(Number(inbound.jitterBufferEmittedCount)) ? Number(inbound.jitterBufferEmittedCount) : null,
+        concealedSamples: Number.isFinite(Number(inbound.concealedSamples)) ? Number(inbound.concealedSamples) : null,
+        totalSamplesReceived: Number.isFinite(Number(inbound.totalSamplesReceived)) ? Number(inbound.totalSamplesReceived) : null
+      };
+      const previous = lastInboundAudioStats;
+      lastInboundAudioStats = current;
 
-    const receivedDelta = Math.max(0, current.packetsReceived - previous.packetsReceived);
-    const lostDelta = Math.max(0, current.packetsLost - previous.packetsLost);
-    const packetDelta = receivedDelta + lostDelta;
-    const lossRate = packetDelta > 0 ? lostDelta / packetDelta : 0;
+      if (previous && previous.id === current.id) {
+        const receivedDelta = Math.max(0, current.packetsReceived - previous.packetsReceived);
+        const lostDelta = Math.max(0, current.packetsLost - previous.packetsLost);
+        const packetDelta = receivedDelta + lostDelta;
+        const lossRate = packetDelta > 0 ? lostDelta / packetDelta : 0;
 
-    const transition = jitterController.onStatsSample({
-      lossRate,
-      jitterMs: current.jitterMs,
-      packetDelta
-    });
-    applyJitterBufferToPeer(pc, transition);
+        if (
+          current.jitterBufferDelay !== null &&
+          previous.jitterBufferDelay !== null &&
+          current.jitterBufferEmittedCount !== null &&
+          previous.jitterBufferEmittedCount !== null
+        ) {
+          const dDelay = Math.max(0, current.jitterBufferDelay - previous.jitterBufferDelay);
+          const dEmitted = current.jitterBufferEmittedCount - previous.jitterBufferEmittedCount;
+          if (dEmitted > 0) {
+            actualBufferDelayMs = (dDelay / dEmitted) * 1000;
+          }
+        }
+
+        let concealedRatio = null;
+        if (
+          current.concealedSamples !== null &&
+          previous.concealedSamples !== null &&
+          current.totalSamplesReceived !== null &&
+          previous.totalSamplesReceived !== null
+        ) {
+          const dConcealed = Math.max(0, current.concealedSamples - previous.concealedSamples);
+          const dSamples = current.totalSamplesReceived - previous.totalSamplesReceived;
+          if (dSamples > 0) {
+            concealedRatio = Math.min(1, dConcealed / dSamples);
+          }
+        }
+
+        const transition = jitterController.onStatsSample({
+          lossRate,
+          jitterMs: current.jitterMs,
+          packetDelta,
+          actualBufferDelayMs,
+          concealedRatio,
+          autoDelayDrain: settings.autoDelayDrain
+        });
+        applyJitterBufferToPeer(pc, transition);
+
+        if (jitterController.consumeFlushRequest()) {
+          flushRemoteAudioElementBuffer(pc, actualBufferDelayMs);
+        }
+      }
+    }
+
+    if (peerConnection === pc && currentCall) {
+      elements.callDiagnosticsText.textContent = describeCallDiagnostics(pc, stats, {
+        bitrateSnapshot: getAdaptiveBitrateSnapshot(audioSender),
+        bufferDelayMs: actualBufferDelayMs ?? jitterController.lastActualBufferDelayMs,
+        bufferMode: jitterController.mode
+      });
+      const selected = selectedCallRoute(stats);
+      if (selected !== lastSelectedCallRoute && selected !== "определяется") {
+        lastSelectedCallRoute = selected;
+        logCallEvent("проверка качества", selected === "через TURN-сервер" ? "маршрут turn" : "маршрут прямой");
+      }
+    }
   } catch {
     // getStats and jitterBufferTarget are optional enhancements; WebRTC keeps its own jitter buffer without them.
+  }
+}
+
+function flushRemoteAudioElementBuffer(pc, observedDelayMs = null) {
+  if (peerConnection !== pc || !currentCall || remoteAudioStopping) return;
+  const audioEl = elements.callRemoteAudio;
+  if (!audioEl || remotePlaybackBlocked) return;
+  const receiver = pc.getReceivers?.().find((candidate) => candidate.track?.kind === "audio" && candidate.track.readyState === "live");
+  const track = receiver?.track ?? audioEl.srcObject?.getAudioTracks?.()[0];
+  if (!track || track.readyState !== "live") return;
+  logCallEvent(
+    "буфер звука",
+    Number.isFinite(observedDelayMs)
+      ? `сброс зависшей задержки (${Math.round(observedDelayMs)} мс)`
+      : "сброс зависшей задержки"
+  );
+  if (receiver) applyJitterBufferTarget(receiver, 0);
+  const wasStopping = remoteAudioStopping;
+  remoteAudioStopping = true;
+  try {
+    const freshStream = new MediaStream([track]);
+    audioEl.srcObject = null;
+    audioEl.srcObject = freshStream;
+    void Promise.resolve().then(() => audioEl.play()).catch(() => {});
+  } catch {
+    // Never interrupt an active call if browser rejects rapid srcObject rebind.
+  } finally {
+    remoteAudioStopping = wasStopping;
   }
 }
 

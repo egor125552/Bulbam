@@ -1,12 +1,13 @@
 import { logDiagnostic } from "./diagnostics-log.js";
 import { translateText } from "./i18n.js";
+import { getCallSettings, updateCallSettings } from "./call-settings.js";
 
 const CATEGORIES = [
   { id: "general", title: "Основные", sections: ["appearance-title", "account-title", "presence-settings-title"] },
   { id: "security", title: "Безопасность", sections: ["account-security-title", "passkeys-settings-title", "admin-recovery-queue-title"] },
   { id: "notifications", title: "Уведомления", sections: ["notifications-title"] },
   { id: "voice", title: "Голосовые сообщения", sections: ["voice-settings-title"] },
-  { id: "calls", title: "Звонки", sections: [] },
+  { id: "calls", title: "Звонки", sections: ["call-stability-title"] },
   { id: "devices", title: "Устройства", sections: ["sessions-title"] },
   { id: "invites", title: "Приглашения", sections: ["invite-title"] },
   { id: "accessibility", title: "Специальные возможности", sections: ["accessibility-title"] },
@@ -167,8 +168,51 @@ export function setupSettingsScreens() {
     });
   }
 
+  setupCallStabilityControls();
   updateSettingsCategories();
   resetSettingsScreen();
+}
+
+function setupCallStabilityControls() {
+  const autoRecovery = document.querySelector("#call-auto-recovery");
+  const smartBitrate = document.querySelector("#call-smart-bitrate");
+  const autoDelayDrain = document.querySelector("#call-auto-delay-drain");
+  const status = document.querySelector("#call-settings-status");
+  if (!autoRecovery && !smartBitrate && !autoDelayDrain) return;
+
+  const sync = () => {
+    const current = getCallSettings();
+    if (autoRecovery) autoRecovery.checked = current.autoRecovery;
+    if (smartBitrate) smartBitrate.checked = current.smartAutoBitrate;
+    if (autoDelayDrain) autoDelayDrain.checked = current.autoDelayDrain;
+  };
+  sync();
+
+  autoRecovery?.addEventListener("change", () => {
+    const next = updateCallSettings({ autoRecovery: autoRecovery.checked });
+    if (status) {
+      status.textContent = translated(next.autoRecovery
+        ? "Автоматическое восстановление звонка включено."
+        : "Автоматическое восстановление звонка выключено.");
+    }
+  });
+  smartBitrate?.addEventListener("change", () => {
+    const next = updateCallSettings({ smartAutoBitrate: smartBitrate.checked });
+    if (status) {
+      status.textContent = translated(next.smartAutoBitrate
+        ? "Умный автобитрейт включён для всех режимов звука."
+        : "Умный автобитрейт выключен. Используется фиксированный максимум режима.");
+    }
+  });
+  autoDelayDrain?.addEventListener("change", () => {
+    const next = updateCallSettings({ autoDelayDrain: autoDelayDrain.checked });
+    if (status) {
+      status.textContent = translated(next.autoDelayDrain
+        ? "Автоматический сброс накопленной задержки включён."
+        : "Автоматический сброс накопленной задержки выключен.");
+    }
+  });
+  window.addEventListener("bulbam:call-settings-changed", sync);
 }
 
 function updateSettingsCategories() {
@@ -225,6 +269,7 @@ export function openSettingsScreen(id) {
   }
 
   dialog.scrollTop = 0;
+  window.dispatchEvent(new CustomEvent("bulbam:settings-screen-opened", { detail: { id } }));
 }
 
 function goBackInSettings() {

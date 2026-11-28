@@ -10,7 +10,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css?v=c22bb0c9186d">
   <link rel="stylesheet" href="/canonical-ui.css?v=8afebfd968af" data-bulbam-canonical-ui>
-  <link rel="modulepreload" href="/boot.4be62991bbc3.js">
+  <link rel="modulepreload" href="/boot.68f79d916aec.js">
 </head>
 <body>
   <a class="skip-link" href="#main">К основному содержимому</a>
@@ -192,7 +192,7 @@
 
         <div id="auth-view-register" class="card auth-card" hidden>
           <h3 id="auth-register-heading" tabindex="-1">Регистрация в Бульбаме</h3>
-          <p class="hint">Для регистрации нужен одноразовый код приглашения. После входа станут доступны личные и групповые чаты, редактирование сообщений, кликабельные ссылки, голосовые 48 кГц, файлы до 512 МБ и групповые звонки.</p>
+          <p class="hint">Для регистрации нужен одноразовый код приглашения. После входа станут доступны личные и групповые чаты, редактирование сообщений, кликабельные ссылки, голосовые 48 кГц, файлы до 512 МБ и звонки с умным автобитрейтом и автовосстановлением.</p>
           <button id="auth-register-guide-button" type="button" class="button-with-icon guide-launch-button" data-icon="compass">Не знаете, как зарегистрироваться?</button>
 
           <div id="registration-guide-dock" class="guide-dock" role="region" aria-label="Пошаговая подсказка" hidden>
@@ -312,7 +312,7 @@
       <ol>
         <li>Нажмите «Новый чат», чтобы найти собеседника или создать группу. У каждого сообщения есть меню действий: ответ, редактирование, реакции, пересылка, избранное и удаление.</li>
         <li>Для безопасного входа откройте «Настройки → Ключи доступа».</li>
-        <li>В звонках можно звонить 1-на-1 или выбирать участников в группе, а «Бульбам Пераход» переносит разговор на другое устройство, где вы уже вошли.</li>
+        <li>В звонках можно звонить 1-на-1 или выбирать участников в группе, а «Бульбам Пераход» переносит разговор на другое устройство, где вы уже вошли. В «Настройках → Звонки» включены автовосстановление связи, умный автобитрейт для всех режимов звука и автоматический сброс накопленной задержки.</li>
         <li>Язык приложения и режим чтения сообщений можно изменить в настройках. VoiceOver и экранные дикторы поддерживаются полностью.</li>
       </ol>
       <label for="welcome-language">Язык интерфейса</label>
@@ -443,7 +443,7 @@
                 <span class="empty-cap-icon is-call" data-icon="phone"></span>
                 <div>
                   <strong>Звонки 1-на-1 и в группах</strong>
-                  <span>Выбор участников и Бульбам Пераход</span>
+                  <span>Умный автобитрейт, автовосстановление и Пераход</span>
                 </div>
               </div>
               <div class="empty-cap-card">
@@ -817,6 +817,26 @@
             <p id="voice-settings-status" class="hint" role="status" aria-live="polite"></p>
           </section>
 
+          <section class="card" aria-labelledby="call-stability-title">
+            <h3 id="call-stability-title">Связь и качество звонка</h3>
+            <p class="hint">Эти настройки помогают звонку выживать на слабом мобильном интернете и Edge, а также убирать накопленную задержку после потерь пакетов.</p>
+            <label class="switch-row">
+              <input id="call-auto-recovery" type="checkbox" checked>
+              Автоматическое восстановление звонка при обрыве или зависании сети
+            </label>
+            <label class="switch-row">
+              <input id="call-smart-bitrate" type="checkbox" checked>
+              Умный автобитрейт для всех режимов звука
+            </label>
+            <p class="hint">Подстраивает битрейт на лету в обычном, чистом, студийном и музыкальном режимах при потерях пакетов или росте задержки, а затем плавно возвращает качество.</p>
+            <label class="switch-row">
+              <input id="call-auto-delay-drain" type="checkbox" checked>
+              Автоматический сброс накопленной задержки после потерь
+            </label>
+            <p class="hint">Отслеживает реальный буфер воспроизведения и активно сбрасывает отставание голоса, как только потери пакетов прекращаются.</p>
+            <p id="call-settings-status" class="hint" role="status" aria-live="polite"></p>
+          </section>
+
           <section class="card" aria-labelledby="call-audio-title">
             <h3 id="call-audio-title">Звонки и микрофон</h3>
             <label for="audio-profile">Режим микрофона</label>
@@ -980,7 +1000,7 @@
   <script type="module">
     try {
       try {
-        await import("/boot.4be62991bbc3.js");
+        await import("/boot.68f79d916aec.js");
       } catch (bundleError) {
         console.warn("[Bulbam] Fingerprinted bundle unavailable, falling back to /boot.js", bundleError);
         await import("/boot.js?fallback=1");

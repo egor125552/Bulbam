@@ -40,7 +40,7 @@ export function selectedCallRoute(stats) {
   return routeText(stats);
 }
 
-export function describeCallDiagnostics(peer, stats) {
+export function describeCallDiagnostics(peer, stats, extra = null) {
   const connection = peer?.connectionState || "неизвестно";
   const ice = peer?.iceConnectionState || "неизвестно";
   const parts = [`Соединение: ${connection}`, `ICE: ${ice}`];
@@ -58,6 +58,17 @@ export function describeCallDiagnostics(peer, stats) {
   if (inbound) {
     if (Number.isFinite(inbound.jitter)) parts.push(`Колебания задержки: ${Math.round(inbound.jitter * 1000)} мс`);
     if (Number.isFinite(inbound.packetsLost)) parts.push(`Потеряно пакетов: ${Math.max(0, inbound.packetsLost)}`);
+  }
+  if (Number.isFinite(extra?.bufferDelayMs)) {
+    const drainNote = extra.bufferMode === "drain" || extra.bufferMode === "flush" ? " (сброс)" : "";
+    parts.push(`Буфер воспроизведения: ${Math.round(extra.bufferDelayMs)} мс${drainNote}`);
+  }
+  if (extra?.bitrateSnapshot && Number.isFinite(extra.bitrateSnapshot.currentBitrate)) {
+    const kbps = Math.round(extra.bitrateSnapshot.currentBitrate / 1000);
+    const label = extra.bitrateSnapshot.enabled
+      ? `Автобитрейт: ${kbps} кбит/с (${extra.bitrateSnapshot.mode || "авто"})`
+      : `Битрейт: ${kbps} кбит/с (фиксированный)`;
+    parts.push(label);
   }
   // Never render candidate addresses, external IPs, user IDs or microphone details.
   return parts.join(". ") + ".";
