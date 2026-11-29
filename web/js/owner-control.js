@@ -365,7 +365,7 @@ export async function refreshOwnerUsers({ announceSummary = false, fromRealtime 
   if (panel) panel.hidden = !authorized;
   if (!authorized) return;
 
-  if (fromRealtime && (refreshing || Date.now() - lastRefreshCompletedAt < 1500)) {
+  if (!announceSummary && (refreshing || Date.now() - lastRefreshCompletedAt < 1500)) {
     return;
   }
 
@@ -445,11 +445,6 @@ export function setupOwnerControl() {
       list.replaceChildren();
       renderOwnerUsers(lastUsers);
     }
-  });
-
-  document.addEventListener("click", (event) => {
-    const button = event.target?.closest?.('[data-open-settings="diagnostics"]');
-    if (button && isOwnerAccount()) void refreshOwnerUsers();
   });
 
   const isCallActive = () =>

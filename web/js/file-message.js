@@ -127,7 +127,7 @@ function createVideoCard(message) {
   video.className = "file-video-player";
   video.controls = true;
   video.playsInline = true;
-  video.preload = "metadata";
+  video.preload = "none";
   video.src = streamUrl;
   video.setAttribute("aria-label", `${translateText("Видео")}: ${file.fileName}`);
 
@@ -157,15 +157,22 @@ function createAudioCard(message, authorName) {
 
   // Keep the HTMLAudioElement attached to document.body so chat list/receipt
   // rerenders never interrupt music playback on Safari/iOS or desktop.
+  // Never set src eagerly on chat open: Edge/2G saturates if many audio cards load at once.
   const audio = document.createElement("audio");
-  audio.preload = "metadata";
-  audio.src = streamUrl;
+  audio.preload = "none";
   audio.hidden = true;
   audio.setAttribute("aria-hidden", "true");
   audio.tabIndex = -1;
   audio.playbackRate = audioPlaybackRate;
   audio.dataset.fileAudioMessageId = message.messageId;
   document.body.append(audio);
+  let audioSourceAttached = false;
+  const ensureAudioSource = () => {
+    if (audioSourceAttached) return;
+    audioSourceAttached = true;
+    audio.preload = "auto";
+    audio.src = streamUrl;
+  };
 
   const header = document.createElement("div");
   header.className = "file-audio-header";
@@ -275,6 +282,7 @@ function createAudioCard(message, authorName) {
 
   playButton.addEventListener("click", async () => {
     if (audio.paused) {
+      ensureAudioSource();
       window.dispatchEvent(new CustomEvent("bulbam:media-play", { detail: { sourceId: message.messageId } }));
       try {
         await audio.play();
@@ -341,7 +349,7 @@ function createAudioCard(message, authorName) {
     playButton.setAttribute("aria-label", `${translateText("Воспроизвести")} ${file.fileName}`);
   });
   audio.addEventListener("error", () => {
-    if (entry.disposing) return;
+    if (entry.disposing || !audioSourceAttached) return;
     announce(`${translateText("Не удалось воспроизвести аудио")} ${file.fileName}. ${translateText("Попробуйте скачать файл.")}`);
   });
 

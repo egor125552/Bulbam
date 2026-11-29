@@ -1,6 +1,6 @@
 import { logDiagnostic, logTraceEvent, diagnosticErrorName } from "./diagnostics-log.js";
 import { language, translateText } from "./i18n.js";
-import { api } from "./api.js";
+import { api, isSlowNetwork } from "./api.js";
 import { chatAccessibleLabel, chatPreview, chatTimeLabel, dayKey, dayLabel, isNearBottom, messageDeliveryState, messageTime } from "./chat-presentation.js";
 import { filePreviewText } from "./file-format.js";
 import { renderFileMessage, resetFileMedia } from "./file-message.js";
@@ -1338,22 +1338,47 @@ function stopRealtime() {
   }
 }
 
+let refreshVisibleInFlight = false;
+
+function scheduleFallbackPoll() {
+  if (!account) return;
+  clearTimeout(pollTimer);
+  const delayMs = isSlowNetwork() ? 15_000 : 5_000;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    if (!account) return;
+    await refreshVisibleState();
+    if (account && !realtimeConnected()) {
+      scheduleFallbackPoll();
+    }
+  }, delayMs);
+}
+
 function startPolling() {
   if (pollTimer || !account) return;
   logDiagnostic('Сеть','резервный опрос включен');
-  pollTimer = setInterval(() => void refreshVisibleState(), 5000);
+  scheduleFallbackPoll();
 }
 
 function stopPolling() {
   if(pollTimer)logDiagnostic('Сеть','резервный опрос остановлен');
-  clearInterval(pollTimer);
+  clearTimeout(pollTimer);
   pollTimer = null;
 }
 
 async function refreshVisibleState() {
+  if (refreshVisibleInFlight) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-  await loadChats({ quiet: true });
-  await loadMessages({ quiet: true });
+  const callActive = document.documentElement?.dataset?.bulbamCallActive === "true";
+  const callMinimized = Boolean(document.querySelector("#call-panel")?.classList.contains("is-minimized"));
+  if (callActive && !callMinimized) return;
+  refreshVisibleInFlight = true;
+  try {
+    await loadChats({ quiet: true });
+    await loadMessages({ quiet: true });
+  } finally {
+    refreshVisibleInFlight = false;
+  }
 }
 
 function captureMessageFocus() {

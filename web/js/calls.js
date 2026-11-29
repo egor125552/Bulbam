@@ -118,6 +118,99 @@ let profileLoggedForSessionId = null;
 let prewarmedIncoming = null;
 let outgoingMicPending = false;
 let missingRelayRecoveryTimer = null;
+let callSessionGeneration = 0;
+let lastInboundPacketAt = 0;
+let lastTelemetryLoggedAt = 0;
+let callTelemetrySummary = null;
+
+function createFreshCallTelemetry() {
+  return {
+    startedAt: Date.now(),
+    connectedAt: 0,
+    minBitrate: Infinity,
+    maxBitrate: 0,
+    sumBitrate: 0,
+    bitrateSamples: 0,
+    bitrateChanges: 0,
+    peakLossPct: 0,
+    sumRttMs: 0,
+    rttSamples: 0,
+    peakBufferMs: 0,
+    recoveries: 0,
+    flushes: 0,
+    route: ""
+  };
+}
+
+function isAudioFlowingRecently() {
+  return isPeerConnected() && lastInboundPacketAt > 0 && (Date.now() - lastInboundPacketAt) < 5_000;
+}
+
+function handleBitrateChangeEvent(evt) {
+  if (!evt || !currentCall) return;
+  const nextKbps = Math.round(Number(evt.nextBitrate || 0) / 1000);
+  const minKbps = Math.round(Number(evt.floorBitrate || 0) / 1000);
+  const maxKbps = Math.round(Number(evt.maxBitrate || 0) / 1000);
+  if (callTelemetrySummary && nextKbps > 0) {
+    callTelemetrySummary.minBitrate = Math.min(callTelemetrySummary.minBitrate, evt.nextBitrate);
+    callTelemetrySummary.maxBitrate = Math.max(callTelemetrySummary.maxBitrate, evt.nextBitrate);
+    if (!evt.initial) callTelemetrySummary.bitrateChanges += 1;
+  }
+  if (!evt.applied && evt.errorName) {
+    logCallEvent("автобитрейт ошибка", `${nextKbps} кбит/с, ${evt.errorName}`);
+    return;
+  }
+  if (evt.initial) {
+    const netLabel = isSlowNetwork() ? "медленная сеть" : "обычная сеть";
+    logCallEvent(
+      "автобитрейт",
+      `старт ${nextKbps} кбит/с (мин ${minKbps}, макс ${maxKbps}, ${evt.profileId}, ${netLabel})`
+    );
+    return;
+  }
+  const prevKbps = Math.round(Number(evt.previousBitrate || 0) / 1000);
+  const parts = [];
+  if (evt.effectiveLoss !== null && Number.isFinite(evt.effectiveLoss)) {
+    parts.push(`потери ${Math.round(evt.effectiveLoss * 100)}%`);
+  }
+  if (evt.rttMs !== null && Number.isFinite(evt.rttMs)) {
+    parts.push(`RTT ${evt.rttMs} мс`);
+  }
+  if (evt.bweKbps !== null && Number.isFinite(evt.bweKbps)) {
+    parts.push(`BWE ${evt.bweKbps}`);
+  }
+  if (evt.actualSentKbps !== null && Number.isFinite(evt.actualSentKbps)) {
+    parts.push(`факт ${evt.actualSentKbps}`);
+  }
+  if (!parts.length && evt.reason) parts.push(evt.reason);
+  parts.push(evt.profileId || "normal");
+  logCallEvent("автобитрейт", `${prevKbps} -> ${nextKbps} кбит/с (${parts.join(", ")})`);
+}
+
+function logCallTelemetrySummary() {
+  const s = callTelemetrySummary;
+  if (!s) return;
+  callTelemetrySummary = null;
+  if (!s.connectedAt && s.bitrateSamples === 0 && s.recoveries === 0) return;
+  const durationSec = s.connectedAt > 0
+    ? Math.max(0, Math.round((Date.now() - s.connectedAt) / 1000))
+    : 0;
+  const parts = [`длит ${durationSec} с`];
+  if (s.bitrateSamples > 0 && Number.isFinite(s.minBitrate) && s.maxBitrate > 0) {
+    const minK = Math.round(s.minBitrate / 1000);
+    const avgK = Math.round((s.sumBitrate / s.bitrateSamples) / 1000);
+    const maxK = Math.round(s.maxBitrate / 1000);
+    parts.push(`битрейт ${minK}/${avgK}/${maxK} кбит/с`);
+    parts.push(`смен ${s.bitrateChanges}`);
+  }
+  if (s.peakLossPct > 0) parts.push(`макс потери ${Math.round(s.peakLossPct)}%`);
+  if (s.rttSamples > 0) parts.push(`ср RTT ${Math.round(s.sumRttMs / s.rttSamples)} мс`);
+  if (s.peakBufferMs > 0) parts.push(`буфер пик ${Math.round(s.peakBufferMs)} мс`);
+  if (s.flushes > 0) parts.push(`сбросов ${s.flushes}`);
+  parts.push(`восст ${s.recoveries}`);
+  if (s.route) parts.push(s.route);
+  logCallEvent("итог звонка", parts.join(", "));
+}
 
 function setCallActivityFlag(active) {
   const next = Boolean(active);
@@ -154,7 +247,7 @@ function isRelayCandidateSignal(item) {
 function hasFreshTurnCache() {
   return Boolean(
     lastIceServers &&
-    (Date.now() - iceServersFetchedAt) < 120_000 &&
+    (Date.now() - iceServersFetchedAt) < 480_000 &&
     turnAvailable(lastIceServers)
   );
 }
@@ -203,7 +296,7 @@ const networkRestoration = createCallNetworkRestoration(({ reason, freshNetwork 
   initialConnectionWatchdog.disarm();
   clearTimeout(recoveryWatchdogTimer);
   recoveryWatchdogTimer = null;
-  const desired = { hard: freshNetwork || recoveryAttempt > 0, reason };
+  const desired = { hard: freshNetwork || recoveryAttempt > 0, reason, force: Boolean(freshNetwork) };
   if (restartInFlight) {
     pendingFastRecovery = { ...desired, callId: currentCall.callId };
     return;
@@ -220,23 +313,53 @@ function onNetworkAvailable(reason) {
 }
 
 const DISCONNECT_RECOVERY_GRACE_MS = 3_500;
+const SLOW_DISCONNECT_RECOVERY_GRACE_MS = 6_500;
 // Mobile ICE/TURN negotiation may take longer than 7 seconds after a radio handover.
 const RECOVERY_WATCHDOG_MS = 12_000;
+const SLOW_RECOVERY_WATCHDOG_MS = 24_000;
 const QUALITY_SAMPLE_MS = 1_000;
 const FALLBACK_ICE_SERVERS = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 const ICE_CANDIDATE_POOL_SIZE = 4;
-const ICE_CACHE_TTL_MS = 180_000;
+const ICE_CACHE_TTL_MS = 600_000;
 const iceBatcher = createIceCandidateBatcher({
   flush: flushIceCandidateBatch,
-  windowMs: 40,
+  windowMs: () => (isSlowNetwork() ? 220 : 40),
   maxBatch: 8,
   immediateFirst: true,
   isUrgent: isRelayCandidateSignal
 });
 const recoveryGate = createRecoveryGate();
 const INITIAL_CONNECTION_WATCHDOG_MS = 5_500;
+const SLOW_INITIAL_CONNECTION_WATCHDOG_MS = 16_000;
 const INITIAL_CONNECTION_GRACE_MS = 4_000;
+const SLOW_INITIAL_CONNECTION_GRACE_MS = 10_000;
 const MISSING_RELAY_RECOVERY_MS = 2_500;
+const SLOW_MISSING_RELAY_RECOVERY_MS = 8_000;
+
+function effectiveInitialWatchdogMs() {
+  return isSlowNetwork() ? SLOW_INITIAL_CONNECTION_WATCHDOG_MS : INITIAL_CONNECTION_WATCHDOG_MS;
+}
+
+function effectiveInitialGraceMs() {
+  return isSlowNetwork() ? SLOW_INITIAL_CONNECTION_GRACE_MS : INITIAL_CONNECTION_GRACE_MS;
+}
+
+function effectiveRecoveryWatchdogMs() {
+  return isSlowNetwork() ? SLOW_RECOVERY_WATCHDOG_MS : RECOVERY_WATCHDOG_MS;
+}
+
+function effectiveDisconnectGraceMs() {
+  return isSlowNetwork() ? SLOW_DISCONNECT_RECOVERY_GRACE_MS : DISCONNECT_RECOVERY_GRACE_MS;
+}
+
+function effectiveMissingRelayMs() {
+  return isSlowNetwork() ? SLOW_MISSING_RELAY_RECOVERY_MS : MISSING_RELAY_RECOVERY_MS;
+}
+
+function effectiveRecoveryCooldownMs() {
+  return isSlowNetwork() ? 20_000 : 11_000;
+}
+
 const initialConnectionWatchdog = createCallConnectionWatchdog((callId) => {
   if (currentCall?.callId !== callId || currentCall.status !== "accepted" || isPeerConnected()) return;
   if (!getCallSettings().autoRecovery) {
@@ -245,23 +368,29 @@ const initialConnectionWatchdog = createCallConnectionWatchdog((callId) => {
     setCallStatus("Соединение не установилось. Автовосстановление выключено — нажмите «Восстановить звук».");
     return;
   }
+  const slow = isSlowNetwork();
+  const baseSec = slow ? "16 s" : "5.5 s";
+  const graceMs = effectiveInitialGraceMs();
+  const totalSec = slow ? "26 s" : "9.5 s";
   // On slow mobile links, TURN relay gathering or an in-flight offer may still be
-  // progressing at 5.5s. Give one short grace extension before restarting ICE.
-  if (!watchdogExtended && (peerConnection?.iceGatheringState === "gathering" || restartInFlight)) {
+  // progressing. Give a grace extension before restarting ICE.
+  if (!watchdogExtended && (peerConnection?.iceGatheringState === "gathering" || restartInFlight || slow)) {
     watchdogExtended = true;
-    logCallEvent("ожидание подключения", "сбор ICE ещё идёт");
+    logCallEvent("ожидание подключения", slow ? "медленная сеть, жду ICE" : "сбор ICE ещё идёт");
+    const sessionGen = callSessionGeneration;
     setTimeout(() => {
+      if (sessionGen !== callSessionGeneration) return;
       if (currentCall?.callId !== callId || currentCall.status !== "accepted" || isPeerConnected()) return;
       if (!getCallSettings().autoRecovery) return;
-      logCallEvent("таймер подключения истёк", "9.5 s");
+      logCallEvent("таймер подключения истёк", totalSec);
       setCallStatus("Соединение зависло. Автоматически восстанавливаю аудио…");
       void recoverCallConnection({ hard: false, reason: "initial-connection-timeout" });
-    }, INITIAL_CONNECTION_GRACE_MS);
+    }, graceMs);
     return;
   }
-  logCallEvent("таймер подключения истёк", "5.5 s");
+  logCallEvent("таймер подключения истёк", baseSec);
   if (isTemporaryTurnOnly() && !relayCandidateSeen) {
-    logCallEvent("TURN не дал relay", "нет кандидата за 5.5 секунд");
+    logCallEvent("TURN не дал relay", `нет кандидата за ${baseSec}`);
     setCallStatus("TURN не отвечает в этой сети. Переподключаюсь через запасной TLS-маршрут…");
   } else {
     setCallStatus("Соединение зависло. Автоматически восстанавливаю аудио…");
@@ -1053,7 +1182,15 @@ async function answerCall() {
       playCallCue("answered");
       currentCall = serverResponse.call;
       recoveryPending = false;
-      showConnectedControls("Соединяем звонок…");
+      const alreadyConnected = isPeerConnected(pc);
+      showConnectedControls(alreadyConnected
+        ? (remotePlaybackBlocked
+          ? "Браузер заблокировал воспроизведение. Нажмите «Включить звук»."
+          : `Разговор идёт. Режим: ${getSelectedAudioProfile().label}.`)
+        : "Соединяем звонок…");
+      if (alreadyConnected && !audioConnectedOnce) {
+        handlePeerConnectionState(pc);
+      }
 
       // Process any extra caller ICE candidates that arrived after call.preoffer.
       const extraSignals = Array.isArray(serverResponse.signals) ? serverResponse.signals : [];
@@ -1161,7 +1298,15 @@ async function answerCall() {
       await attachLocalStreamToPeerConnection(pc, localStream, profileSessionId);
     }
 
-    showConnectedControls("Соединяем звонок…");
+    const alreadyConnectedFallback = isPeerConnected(pc);
+    showConnectedControls(alreadyConnectedFallback
+      ? (remotePlaybackBlocked
+        ? "Браузер заблокировал воспроизведение. Нажмите «Включить звук»."
+        : `Разговор идёт. Режим: ${getSelectedAudioProfile().label}.`)
+      : "Соединяем звонок…");
+    if (alreadyConnectedFallback && !audioConnectedOnce) {
+      handlePeerConnectionState(pc);
+    }
     const piggybackedSignals = Array.isArray(serverAnswer.value.signals) ? serverAnswer.value.signals : [];
     let hasPreOffer = false;
     for (const signal of piggybackedSignals) {
@@ -1696,18 +1841,35 @@ async function beginOfferIfNeeded({ allowDeferredMic = false } = {}) {
   }
 }
 
-async function restartOffer({ rebuild = false, refreshIce = true, automatic = false } = {}) {
+async function restartOffer({ rebuild = false, refreshIce = true, automatic = false, reason = "", force = false } = {}) {
   if (!currentCall || currentCall.direction !== "outgoing" || currentCall.status !== "accepted") return false;
   if (restartInFlight) return false;
+  if (automatic && !force && isPeerConnected() && reason !== "mic-direction-upgrade") {
+    logCallEvent("восстановление отменено", "соединение уже активно");
+    return false;
+  }
+  const sessionGen = callSessionGeneration;
+  const targetCallId = currentCall.callId;
   restartInFlight = true;
   try {
     const freshIceServers = refreshIce ? await getIceServers({ refresh: true }) : await getIceServers();
+    if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId || currentCall.status !== "accepted") {
+      return false;
+    }
+    if (automatic && !force && isPeerConnected() && reason !== "mic-direction-upgrade") {
+      logCallEvent("восстановление отменено", "успело соединиться");
+      return false;
+    }
+
     let pc = peerConnection;
 
     if (rebuild || !pc || pc.signalingState !== "stable") {
       cleanupPeerConnection();
       remoteCandidates = [];
       pc = await ensurePeerConnection({ iceServers: freshIceServers });
+      if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId || peerConnection !== pc) {
+        return false;
+      }
     } else {
       try {
         const currentConfiguration = typeof pc.getConfiguration === "function" ? pc.getConfiguration() : {};
@@ -1720,7 +1882,13 @@ async function restartOffer({ rebuild = false, refreshIce = true, automatic = fa
 
     localNegotiationId = crypto.randomUUID();
     const rawOffer = await pc.createOffer({ iceRestart: true });
+    if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId || peerConnection !== pc) {
+      return false;
+    }
     const offer = await applyLocalDescriptionWithOpusTuning(pc, rawOffer);
+    if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId || peerConnection !== pc) {
+      return false;
+    }
     offerStarted = true;
     await sendSignal("offer", {
       type: offer.type,
@@ -1728,13 +1896,16 @@ async function restartOffer({ rebuild = false, refreshIce = true, automatic = fa
       recoveryMode: rebuild ? "rebuild" : "ice-restart",
       negotiationId: localNegotiationId
     });
+    if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId) return false;
     setCallStatus(rebuild
       ? "Перестраиваю аудиосоединение через свежий сетевой маршрут…"
       : "Восстанавливаю аудио без разрыва медиасессии…");
     return true;
   } catch (error) {
-    offerStarted = false;
-    if (!automatic) setCallStatus(`Не удалось восстановить аудиосоединение: ${error.message}`);
+    if (sessionGen === callSessionGeneration && currentCall?.callId === targetCallId) {
+      offerStarted = false;
+      if (!automatic) setCallStatus(`Не удалось восстановить аудиосоединение: ${error.message}`);
+    }
     return false;
   } finally {
     restartInFlight = false;
@@ -1744,9 +1915,10 @@ async function restartOffer({ rebuild = false, refreshIce = true, automatic = fa
       const pending = pendingFastRecovery;
       pendingFastRecovery = null;
       queueMicrotask(() => {
-        if (currentCall?.callId === pending.callId && currentCall.status === "accepted" &&
-            !recoveryPending && !isPeerConnected())
-          void recoverCallConnection({ hard: pending.hard, reason: pending.reason });
+        if (sessionGen === callSessionGeneration &&
+            currentCall?.callId === pending.callId && currentCall.status === "accepted" &&
+            !recoveryPending && (pending.force || !isPeerConnected()))
+          void recoverCallConnection({ hard: pending.hard, reason: pending.reason, force: Boolean(pending.force) });
       });
     }
   }
@@ -2066,13 +2238,15 @@ function bindPeerConnectionListeners(pc, discoveredCandidateTypes, profileSessio
       if (currentCall?.status === "accepted" && hasTurnRelay() && !relayCandidateSeen && !isPeerConnected() && getCallSettings().autoRecovery) {
         clearTimeout(missingRelayRecoveryTimer);
         const targetCallId = currentCall.callId;
+        const sessionGen = callSessionGeneration;
         missingRelayRecoveryTimer = setTimeout(() => {
           missingRelayRecoveryTimer = null;
+          if (sessionGen !== callSessionGeneration) return;
           if (currentCall?.callId !== targetCallId || peerConnection !== pc || currentCall.status !== "accepted") return;
           if (isPeerConnected() || relayCandidateSeen || !getCallSettings().autoRecovery) return;
           logCallEvent("TURN не дал relay", "быстрый перезапуск с обновлением TURN");
           void recoverCallConnection({ hard: false, reason: "missing-turn-relay" });
-        }, MISSING_RELAY_RECOVERY_MS);
+        }, effectiveMissingRelayMs());
       }
     }
     if (pc.iceGatheringState === "complete" && !discoveredCandidateTypes.has("relay") &&
@@ -2168,7 +2342,11 @@ async function attachLocalStreamToPeerConnection(pc, stream, profileSessionId = 
   }
 
   if (sender) {
-    void tuneAudioSender(sender, undefined, { managedExternally: true }).catch(() => {});
+    void tuneAudioSender(sender, undefined, {
+      managedExternally: true,
+      slowNetwork: isSlowNetwork(),
+      onBitrateChange: handleBitrateChangeEvent
+    }).catch(() => {});
   }
   if (profileSessionId) {
     callProfiler.mark("mic_attached", profileSessionId);
@@ -2191,9 +2369,19 @@ async function attachLocalStreamToPeerConnection(pc, stream, profileSessionId = 
 
 async function createPeerConnection({ iceServers: providedIceServers = null, refreshIce = false, allowDeferredMic = false } = {}, epoch) {
   const profileSessionId = activeProfileSessionId;
-  if (!localStream && !allowDeferredMic) localStream = await requestMicrophone();
+  const sessionGen = callSessionGeneration;
+  if (!localStream && !allowDeferredMic) {
+    const acquired = await requestMicrophone();
+    if (epoch !== peerCreationEpoch || sessionGen !== callSessionGeneration || !currentCall) {
+      for (const track of acquired.getTracks()) track.stop();
+      throw new Error("Создание устаревшего аудиосоединения отменено.");
+    }
+    localStream = acquired;
+  }
   const iceServers = providedIceServers ?? await getIceServers({ refresh: refreshIce });
-  if (epoch !== peerCreationEpoch) throw new Error("Создание устаревшего аудиосоединения отменено.");
+  if (epoch !== peerCreationEpoch || sessionGen !== callSessionGeneration || !currentCall) {
+    throw new Error("Создание устаревшего аудиосоединения отменено.");
+  }
   callProfiler.mark("pc_create_start", profileSessionId);
   const desiredPolicy = callIcePolicy(iceServers, isTemporaryTurnOnly());
   let pc = null;
@@ -2221,7 +2409,7 @@ async function createPeerConnection({ iceServers: providedIceServers = null, ref
 
   if (localStream) {
     for (const track of localStream.getTracks()) {
-      if (epoch !== peerCreationEpoch) {
+      if (epoch !== peerCreationEpoch || sessionGen !== callSessionGeneration) {
         pc.close();
         throw new Error("Создание устаревшего аудиосоединения отменено.");
       }
@@ -2229,14 +2417,18 @@ async function createPeerConnection({ iceServers: providedIceServers = null, ref
       logDiagnostic('Звонки','дорожка добавлена',track.kind==='audio'?'audio':'другое');
       if (track.kind === "audio") {
         // Do not block SDP offer/answer creation waiting for sender encoder tuning.
-        void tuneAudioSender(sender, undefined, { managedExternally: true }).catch(() => {});
+        void tuneAudioSender(sender, undefined, {
+          managedExternally: true,
+          slowNetwork: isSlowNetwork(),
+          onBitrateChange: handleBitrateChangeEvent
+        }).catch(() => {});
       }
     }
   }
   callProfiler.mark("pc_created", profileSessionId);
 
   bindPeerConnectionListeners(pc, discoveredCandidateTypes, profileSessionId);
-  if (epoch !== peerCreationEpoch) {
+  if (epoch !== peerCreationEpoch || sessionGen !== callSessionGeneration) {
     pc.close();
     throw new Error("Создание устаревшего аудиосоединения отменено.");
   }
@@ -2319,6 +2511,8 @@ function handlePeerConnectionState(pc) {
     watchdogExtended = false;
     recoveryGate.reset();
     lastConnectedAt = Date.now();
+    if (!callTelemetrySummary) callTelemetrySummary = createFreshCallTelemetry();
+    if (!callTelemetrySummary.connectedAt) callTelemetrySummary.connectedAt = lastConnectedAt;
     const recovered = networkRecoveryActive;
     clearAutomaticRecoveryTimers();
     recoveryAttempt = 0;
@@ -2396,8 +2590,10 @@ function scheduleAutomaticRecovery(pc, reason) {
   if (!getCallSettings().autoRecovery) return;
   if (disconnectRecoveryTimer || restartInFlight || recoveryPending) return;
   if (!currentCall || currentCall.status !== "accepted") return;
+  const sessionGen = callSessionGeneration;
   disconnectRecoveryTimer = setTimeout(() => {
     disconnectRecoveryTimer = null;
+    if (sessionGen !== callSessionGeneration) return;
     if (peerConnection !== pc || !currentCall || currentCall.status !== "accepted") return;
     if (!getCallSettings().autoRecovery) return;
     const stillDisconnected = pc.connectionState === "disconnected" ||
@@ -2405,36 +2601,46 @@ function scheduleAutomaticRecovery(pc, reason) {
       pc.iceConnectionState === "disconnected" ||
       pc.iceConnectionState === "failed";
     if (stillDisconnected) void recoverCallConnection({ hard: false, reason });
-  }, DISCONNECT_RECOVERY_GRACE_MS);
+  }, effectiveDisconnectGraceMs());
 }
 
-async function recoverCallConnection({ hard, reason }) {
+async function recoverCallConnection({ hard, reason, force = false }) {
   if (!currentCall || currentCall.status !== "accepted" || recoveryPending) return;
-  if (restartInFlight || !recoveryGate.admit(currentCall.callId)) {
+  if (!force && isPeerConnected() && reason !== "client-reconnect" && reason !== "mic-direction-upgrade") {
+    logCallEvent("восстановление пропущено", "соединение уже активно");
+    return;
+  }
+  if (restartInFlight || !recoveryGate.admit(currentCall.callId, Date.now(), effectiveRecoveryCooldownMs())) {
     logCallEvent("восстановление пропущено", "ожидаю текущую попытку");
     return;
   }
 
+  const sessionGen = callSessionGeneration;
+  const targetCallId = currentCall.callId;
   clearTimeout(disconnectRecoveryTimer);
   disconnectRecoveryTimer = null;
   networkRecoveryActive = true;
   recoveryAttempt = hard ? Math.max(2, recoveryAttempt + 1) : Math.max(recoveryAttempt, 1);
+  if (!callTelemetrySummary) callTelemetrySummary = createFreshCallTelemetry();
+  callTelemetrySummary.recoveries += 1;
   logCallEvent("восстановление", `попытка ${recoveryAttempt}, ${hard ? "пересоздание" : "обновление ice"}`);
   callProfiler.mark("ice_restart_triggered", activeProfileSessionId, { meta: String(reason || "recovery") });
   raiseJitterBufferForNetworkStress(peerConnection, hard ? "severe" : "degraded");
   setCallStatus(hard
     ? "Первый маршрут не восстановился. Перестраиваю соединение и обновляю STUN/TURN…"
-    : "Сеть прервалась. Обновляю STUN/TURN и восстанавливаю звонок автоматически…");
+    : "Сеть прервалась. Восстанавливаю звонок автоматически…");
 
   try {
     if (currentCall.direction === "outgoing") {
-      // Always refresh TURN credentials when initial connection timed out or TURN
-      // failed to yield a relay candidate; otherwise reuse fresh cache for fast soft restart.
-      const shouldRefreshIce = hard ||
-        reason === "initial-connection-timeout" ||
+      // On slow Edge links, reuse fresh cached TURN credentials instead of stalling
+      // 2-12 seconds on GET /calls/ice before every recovery attempt.
+      const slow = isSlowNetwork();
+      const shouldRefreshIce = !hasFreshTurnCache() ||
+        force ||
         reason === "missing-turn-relay" ||
-        !hasFreshTurnCache();
-      await restartOffer({ rebuild: hard, refreshIce: shouldRefreshIce, automatic: true });
+        (!slow && (hard || reason === "initial-connection-timeout" || reason === "ice-failed" || reason === "connection-failed")) ||
+        (slow && hard && recoveryAttempt >= 3);
+      await restartOffer({ rebuild: hard, refreshIce: shouldRefreshIce, automatic: true, reason, force });
     } else {
       await sendSignal("resume", {
         reason,
@@ -2444,14 +2650,18 @@ async function recoverCallConnection({ hard, reason }) {
   } catch {
     // The network may still be completely offline. The watchdog retries with a fresh route.
   } finally {
-    armRecoveryWatchdog();
+    if (sessionGen === callSessionGeneration && currentCall?.callId === targetCallId && !isPeerConnected()) {
+      armRecoveryWatchdog();
+    }
   }
 }
 
 function armRecoveryWatchdog() {
   clearTimeout(recoveryWatchdogTimer);
+  const sessionGen = callSessionGeneration;
   recoveryWatchdogTimer = setTimeout(() => {
     recoveryWatchdogTimer = null;
+    if (sessionGen !== callSessionGeneration) return;
     if (!currentCall || currentCall.status !== "accepted" || recoveryPending) return;
     if (isPeerConnected()) {
       clearAutomaticRecoveryTimers();
@@ -2473,14 +2683,16 @@ function armRecoveryWatchdog() {
       setCallStatus("Прямое соединение не устанавливается, резервный TURN-сервер пока не настроен. Ожидаю новый сетевой маршрут…");
       recoveryWatchdogTimer = setTimeout(() => {
         recoveryWatchdogTimer = null;
-        if (currentCall?.status === "accepted" && !recoveryPending && !isPeerConnected())
+        if (sessionGen === callSessionGeneration && currentCall?.status === "accepted" && !recoveryPending && !isPeerConnected())
           void recoverCallConnection({ hard: true, reason: "stun-only-retry" });
       }, 35_000);
       return;
     }
+    // On slow Edge links, try soft ICE restart before destructive PeerConnection teardown.
+    const shouldRebuild = isSlowNetwork() ? recoveryAttempt >= 2 : true;
     setCallStatus("Звук пока не вернулся. Проверяю новое соединение автоматически, звонок сохраняется…");
-    void recoverCallConnection({ hard: true, reason: "recovery-watchdog" });
-  }, RECOVERY_WATCHDOG_MS);
+    void recoverCallConnection({ hard: shouldRebuild, reason: "recovery-watchdog" });
+  }, effectiveRecoveryWatchdogMs());
 }
 
 function hasTurnRelay() {
@@ -2534,16 +2746,26 @@ async function sampleInboundAudioQuality(pc) {
     const audioSender = pc.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
     if (audioSender) {
       await stepAdaptiveBitrateWithStats(audioSender, getSelectedAudioProfile(), stats, {
-        enabled: settings.smartAutoBitrate
+        enabled: settings.smartAutoBitrate,
+        slowNetwork: isSlowNetwork(),
+        onBitrateChange: handleBitrateChangeEvent
       });
     }
     let inbound = null;
+    let pairRttMs = null;
     stats.forEach((report) => {
       const kind = report.kind ?? report.mediaType;
       if (!inbound && report.type === "inbound-rtp" && kind === "audio" && !report.isRemote) inbound = report;
+      if (report.type === "candidate-pair" && (report.selected || (report.nominated && report.state === "succeeded"))) {
+        if (Number.isFinite(Number(report.currentRoundTripTime)) && Number(report.currentRoundTripTime) >= 0) {
+          pairRttMs = Math.round(Number(report.currentRoundTripTime) * 1000);
+        }
+      }
     });
 
     let actualBufferDelayMs = null;
+    let currentLossPct = null;
+    let currentJitterMs = null;
     if (inbound) {
       const current = {
         id: inbound.id,
@@ -2555,6 +2777,7 @@ async function sampleInboundAudioQuality(pc) {
         concealedSamples: Number.isFinite(Number(inbound.concealedSamples)) ? Number(inbound.concealedSamples) : null,
         totalSamplesReceived: Number.isFinite(Number(inbound.totalSamplesReceived)) ? Number(inbound.totalSamplesReceived) : null
       };
+      currentJitterMs = Math.round(current.jitterMs);
       const previous = lastInboundAudioStats;
       lastInboundAudioStats = current;
 
@@ -2563,6 +2786,10 @@ async function sampleInboundAudioQuality(pc) {
         const lostDelta = Math.max(0, current.packetsLost - previous.packetsLost);
         const packetDelta = receivedDelta + lostDelta;
         const lossRate = packetDelta > 0 ? lostDelta / packetDelta : 0;
+        currentLossPct = Math.round(lossRate * 100);
+        if (receivedDelta > 0) {
+          lastInboundPacketAt = Date.now();
+        }
 
         if (
           current.jitterBufferDelay !== null &&
@@ -2604,19 +2831,66 @@ async function sampleInboundAudioQuality(pc) {
         if (jitterController.consumeFlushRequest()) {
           flushRemoteAudioElementBuffer(pc, actualBufferDelayMs);
         }
+      } else if (current.packetsReceived > 0) {
+        lastInboundPacketAt = Date.now();
       }
     }
 
     if (peerConnection === pc && currentCall) {
+      const bitrateSnapshot = getAdaptiveBitrateSnapshot(audioSender);
+      const bufferDelay = actualBufferDelayMs ?? jitterController.lastActualBufferDelayMs;
       elements.callDiagnosticsText.textContent = describeCallDiagnostics(pc, stats, {
-        bitrateSnapshot: getAdaptiveBitrateSnapshot(audioSender),
-        bufferDelayMs: actualBufferDelayMs ?? jitterController.lastActualBufferDelayMs,
+        bitrateSnapshot,
+        bufferDelayMs: bufferDelay,
         bufferMode: jitterController.mode
       });
       const selected = selectedCallRoute(stats);
+      const routeShort = selected === "через TURN-сервер"
+        ? "turn"
+        : (selected === "прямое соединение" ? "прямой" : "");
       if (selected !== lastSelectedCallRoute && selected !== "определяется") {
         lastSelectedCallRoute = selected;
         logCallEvent("проверка качества", selected === "через TURN-сервер" ? "маршрут turn" : "маршрут прямой");
+      }
+
+      if (!callTelemetrySummary) callTelemetrySummary = createFreshCallTelemetry();
+      if (bitrateSnapshot?.currentBitrate) {
+        callTelemetrySummary.minBitrate = Math.min(callTelemetrySummary.minBitrate, bitrateSnapshot.currentBitrate);
+        callTelemetrySummary.maxBitrate = Math.max(callTelemetrySummary.maxBitrate, bitrateSnapshot.currentBitrate);
+        callTelemetrySummary.sumBitrate += bitrateSnapshot.currentBitrate;
+        callTelemetrySummary.bitrateSamples += 1;
+      }
+      if (currentLossPct !== null) {
+        callTelemetrySummary.peakLossPct = Math.max(callTelemetrySummary.peakLossPct, currentLossPct);
+      }
+      if (pairRttMs !== null) {
+        callTelemetrySummary.sumRttMs += pairRttMs;
+        callTelemetrySummary.rttSamples += 1;
+      }
+      if (Number.isFinite(bufferDelay)) {
+        callTelemetrySummary.peakBufferMs = Math.max(callTelemetrySummary.peakBufferMs, bufferDelay);
+      }
+      if (routeShort) callTelemetrySummary.route = routeShort;
+
+      const nowMs = Date.now();
+      if (nowMs - lastTelemetryLoggedAt >= 5_000) {
+        lastTelemetryLoggedAt = nowMs;
+        const fields = [];
+        if (bitrateSnapshot?.currentBitrate) {
+          fields.push(`цель ${Math.round(bitrateSnapshot.currentBitrate / 1000)} кбит/с`);
+        }
+        if (bitrateSnapshot?.actualSentKbps !== null && bitrateSnapshot?.actualSentKbps !== undefined) {
+          fields.push(`отпр ${bitrateSnapshot.actualSentKbps}`);
+        }
+        if (bitrateSnapshot?.actualRecvKbps !== null && bitrateSnapshot?.actualRecvKbps !== undefined) {
+          fields.push(`приём ${bitrateSnapshot.actualRecvKbps}`);
+        }
+        if (currentLossPct !== null) fields.push(`потери ${currentLossPct}%`);
+        if (pairRttMs !== null) fields.push(`RTT ${pairRttMs} мс`);
+        if (currentJitterMs !== null) fields.push(`джиттер ${currentJitterMs} мс`);
+        if (Number.isFinite(bufferDelay)) fields.push(`буфер ${Math.round(bufferDelay)} мс`);
+        if (routeShort) fields.push(routeShort);
+        if (fields.length) logCallEvent("телеметрия", fields.join(", "));
       }
     }
   } catch {
@@ -2631,6 +2905,7 @@ function flushRemoteAudioElementBuffer(pc, observedDelayMs = null) {
   const receiver = pc.getReceivers?.().find((candidate) => candidate.track?.kind === "audio" && candidate.track.readyState === "live");
   const track = receiver?.track ?? audioEl.srcObject?.getAudioTracks?.()[0];
   if (!track || track.readyState !== "live") return;
+  if (callTelemetrySummary) callTelemetrySummary.flushes += 1;
   logCallEvent(
     "буфер звука",
     Number.isFinite(observedDelayMs)
@@ -2835,16 +3110,19 @@ async function processSignal(signal) {
     if (signal.kind === "resume") {
       if (currentCall.direction === "outgoing" && !recoveryPending) {
         const hard = signal.payload?.mode === "rebuild";
+        const reason = typeof signal.payload?.reason === "string" ? signal.payload.reason : "peer-reconnect";
+        const isManualClientReconnect = reason === "client-reconnect";
         const createdAt = Number(signal.createdAt) || 0;
-        const isStaleDuringHealthyCall = isPeerConnected() && !(
-          hard && createdAt > lastConnectedAt + 3_000
+        const healthyAudio = isAudioFlowingRecently();
+        const isStaleDuringHealthyCall = isPeerConnected() && !isManualClientReconnect && (
+          healthyAudio || !(hard && createdAt > lastConnectedAt + 5_000)
         );
         if (isStaleDuringHealthyCall) {
-          logCallEvent("восстановление пропущено", "соединение уже активно");
+          logCallEvent("восстановление пропущено", healthyAudio ? "аудиопоток активен" : "соединение уже активно");
         } else {
           await recoverCallConnection({
-            hard,
-            reason: typeof signal.payload?.reason === "string" ? signal.payload.reason : "peer-reconnect"
+            hard: isSlowNetwork() && !isManualClientReconnect ? false : hard,
+            reason
           });
         }
       }
@@ -2854,11 +3132,12 @@ async function processSignal(signal) {
 
     const recoveryMode = signal.payload?.recoveryMode;
     const profileSessionId = activeProfileSessionId;
+    const sessionGen = callSessionGeneration;
     if (signal.kind === "offer") callProfiler.mark("offer_received", profileSessionId);
     else if (signal.kind === "answer") callProfiler.mark("answer_received", profileSessionId);
     else if (signal.kind === "ice") callProfiler.mark("first_remote_ice", profileSessionId);
     let pc = await ensurePeerConnection();
-    if (currentCall?.callId !== processingCallId || pc !== peerConnection) return true;
+    if (sessionGen !== callSessionGeneration || currentCall?.callId !== processingCallId || pc !== peerConnection) return true;
     if (signal.kind === "offer") {
       const incomingNegotiation = signal.payload?.negotiationId ?? null;
       // A repeated WebSocket + polling delivery must not rebuild twice.
@@ -2871,12 +3150,14 @@ async function processSignal(signal) {
         const pendingCandidates = remoteCandidates;
         cleanupPeerConnection();
         remoteCandidates = pendingCandidates;
-        pc = await ensurePeerConnection({ refreshIce: true });
+        pc = await ensurePeerConnection({ refreshIce: !isSlowNetwork() || !hasFreshTurnCache() });
+        if (sessionGen !== callSessionGeneration || currentCall?.callId !== processingCallId || pc !== peerConnection) return true;
       } else if (pc.signalingState !== "stable") {
         const pendingCandidates = remoteCandidates;
         cleanupPeerConnection();
         remoteCandidates = pendingCandidates;
         pc = await ensurePeerConnection();
+        if (sessionGen !== callSessionGeneration || currentCall?.callId !== processingCallId || pc !== peerConnection) return true;
       }
       remoteNegotiationId = incomingNegotiation;
       await pc.setRemoteDescription({ type: signal.payload.type, sdp: signal.payload.sdp });
@@ -2981,7 +3262,8 @@ function syncCallPollingCadence({ immediateSignals = false, immediateState = fal
     status: currentCall.status,
     peerConnected: isPeerConnected(),
     realtimeOpen: realtimeConnected(),
-    recoveryPending
+    recoveryPending,
+    slowNetwork: isSlowNetwork()
   });
 
   if (signalMs !== activeSignalPollMs) {
@@ -3799,7 +4081,7 @@ function showConnectedControls(status) {
   setCallActivityFlag(true);
   startCallTimer();
   if (currentCall?.status === "accepted" && !audioConnectedOnce && !isGroupCall(currentCall))
-    initialConnectionWatchdog.arm(currentCall.callId);
+    initialConnectionWatchdog.arm(currentCall.callId, effectiveInitialWatchdogMs());
   elements.callPanel.hidden = false;
   const focusMoved = [elements.callAnswerButton, elements.callResumeButton].includes(document.activeElement);
   setCallPresentation("connected");
@@ -3867,6 +4149,7 @@ function finishCall(message) {
   if (currentCall) {
     callProfiler.mark("call_ended", activeProfileSessionId);
     logProfilerSummaryOnce(activeProfileSessionId);
+    logCallTelemetrySummary();
     clearCallNotifications(currentCall.callId);
     logCallEvent(message.includes("отклон") ? "звонок отклонён" : "звонок завершён");
     stopCallCues();
@@ -4047,6 +4330,10 @@ function setMuted(nextMuted) {
 }
 
 function cleanupMedia() {
+  callSessionGeneration += 1;
+  lastInboundPacketAt = 0;
+  lastTelemetryLoggedAt = 0;
+  callTelemetrySummary = null;
   setCallActivityFlag(false);
   abortCallRequests();
   initialConnectionWatchdog.disarm();
@@ -4141,6 +4428,10 @@ function stopLocalStream() {
 }
 
 function resetCallRuntime() {
+  callSessionGeneration += 1;
+  lastInboundPacketAt = 0;
+  lastTelemetryLoggedAt = 0;
+  callTelemetrySummary = null;
   setCallActivityFlag(false);
   abortCallRequests();
   initialConnectionWatchdog.disarm();

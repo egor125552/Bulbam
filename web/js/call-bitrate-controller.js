@@ -4,22 +4,27 @@
 // - Drops immediately on real packet loss, Safari/WebKit inbound-loss fallback,
 //   RTT queue inflation over adaptive baseline RTT, or low BWE
 //   (candidate-pair.availableOutgoingBitrate).
-// - Uses profile-specific Edge/2G survival floors (10–20 kbps) so speech stays
-//   intelligible even on 2G/Edge, while smoothly recovering up to profile
-//   maxBitrate via AIMD when the network stabilizes.
-// - Can be toggled via Call Settings (`smartAutoBitrate`).
+// - Drops all the way down to 8 kbps (8_000 bps) survival floor on Edge/2G so
+//   speech stays alive even on severely congested cellular links, and starts
+//   conservatively (12–16 kbps) on detected slow networks to avoid uplink
+//   bufferbloat at second 0.
+// - Measures real outgoing & incoming kbps from WebRTC RTP byte counters and
+//   emits structured change notifications for diagnostic logging.
+// - Never writes non-standard/unsupported encoding fields (like priority) that
+//   cause Safari/WebKit setParameters() to silently reject maxBitrate updates.
 
 import { getCallSettings } from "./call-settings.js";
 
-const DEFAULT_FLOOR_BITRATE = 10_000;
+const DEFAULT_FLOOR_BITRATE = 8_000;
 const PROFILE_FLOOR_BITRATE = Object.freeze({
-  normal: 10_000,
-  clean: 12_000,
-  studio: 16_000,
-  music: 20_000
+  normal: 8_000,
+  clean: 8_000,
+  studio: 8_000,
+  music: 8_000
 });
 const STEP_BITRATE = 2_000;
 const SEVERE_LOSS = 0.08;
+const EXTREME_LOSS = 0.16;
 const DEGRADED_LOSS = 0.025;
 const GOOD_LOSS = 0.01;
 const SEVERE_RTT = 0.45;
@@ -32,6 +37,7 @@ const SEVERE_RTT_INFLATION = 0.26;
 const DEGRADED_RTT_INFLATION = 0.12;
 const GOOD_RTT_INFLATION = 0.06;
 const EXTREME_ABSOLUTE_RTT = 0.72;
+const CRITICAL_ABSOLUTE_RTT = 1.2;
 const HIGH_ABSOLUTE_RTT = 0.48;
 const SEVERE_JITTER_SEC = 0.085;
 const DEGRADED_JITTER_SEC = 0.045;
@@ -49,6 +55,29 @@ export function bitrateBounds(profile) {
     ? Math.min(maxBitrate, roundBitrate(profileFloor))
     : Math.min(maxBitrate, Math.max(16_000, roundBitrate(maxBitrate * 0.25)));
   return { floorBitrate, maxBitrate };
+}
+
+export function initialBitrateForNetwork(profile, connection = null, { slowNetwork = false } = {}) {
+  const bounds = bitrateBounds(profile);
+  const conn = connection ?? (typeof navigator !== "undefined" ? navigator.connection : null);
+  const effectiveType = String(conn?.effectiveType || "").toLowerCase();
+  const rtt = finiteNumber(conn?.rtt);
+  const downlink = finiteNumber(conn?.downlink);
+  const saveData = Boolean(conn?.saveData);
+
+  if (effectiveType === "slow-2g" || (downlink !== null && downlink > 0 && downlink <= 0.1)) {
+    return clampBitrate(roundBitrate(profile?.id ? 12_000 : bounds.maxBitrate * 0.35), bounds);
+  }
+  if (effectiveType === "2g" || (rtt !== null && rtt >= 400) || (downlink !== null && downlink > 0 && downlink <= 0.35) || saveData) {
+    if (profile?.id) {
+      return clampBitrate(roundBitrate(Math.min(16_000, bounds.maxBitrate * 0.5)), bounds);
+    }
+    return clampBitrate(roundBitrate(bounds.maxBitrate * 0.5), bounds);
+  }
+  if (slowNetwork) {
+    return clampBitrate(roundBitrate(Math.min(16_000, bounds.maxBitrate * 0.5)), bounds);
+  }
+  return bounds.maxBitrate;
 }
 
 export function classifySenderNetwork(sample) {
@@ -78,8 +107,13 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
   const rttInflation = (rtt !== null && baseRtt !== null) ? Math.max(0, rtt - baseRtt) : null;
 
   if (effectiveLoss === null && rtt === null && jitter === null && !finiteNumber(sample?.availableOutgoingBitrate)) {
-    return { level: "unknown", reason: "нет метрик", effectiveLoss: null, rttInflation: null };
+    return { level: "unknown", reason: "нет метрик", effectiveLoss: null, rttInflation: null, extreme: false };
   }
+
+  const extreme = Boolean(
+    (effectiveLoss !== null && effectiveLoss >= EXTREME_LOSS) ||
+    (rtt !== null && rtt >= CRITICAL_ABSOLUTE_RTT)
+  );
 
   if (
     (effectiveLoss !== null && effectiveLoss >= SEVERE_LOSS) ||
@@ -94,7 +128,7 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
         : jitter !== null && jitter >= SEVERE_JITTER_SEC
           ? `джиттер ${Math.round(jitter * 1000)} мс`
           : `высокий RTT ${Math.round(rtt * 1000)} мс`;
-    return { level: "severe", reason, effectiveLoss, rttInflation };
+    return { level: "severe", reason, effectiveLoss, rttInflation, extreme };
   }
 
   if (
@@ -110,7 +144,7 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
         : jitter !== null && jitter >= DEGRADED_JITTER_SEC
           ? `джиттер ${Math.round(jitter * 1000)} мс`
           : `высокий RTT ${Math.round(rtt * 1000)} мс`;
-    return { level: "degraded", reason, effectiveLoss, rttInflation };
+    return { level: "degraded", reason, effectiveLoss, rttInflation, extreme: false };
   }
 
   const lossGood = effectiveLoss === null || effectiveLoss <= GOOD_LOSS;
@@ -120,9 +154,9 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
   const jitterGood = jitter === null || jitter <= 0.03;
 
   if (lossGood && rttGood && jitterGood) {
-    return { level: "good", reason: "канал стабилен", effectiveLoss, rttInflation };
+    return { level: "good", reason: "канал стабилен", effectiveLoss, rttInflation, extreme: false };
   }
-  return { level: "steady", reason: "удержание", effectiveLoss, rttInflation };
+  return { level: "steady", reason: "удержание", effectiveLoss, rttInflation, extreme: false };
 }
 
 export function nextAdaptiveBitrate(state, level) {
@@ -170,8 +204,13 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
   if (level === "severe") {
     next.badSamples = 0;
     next.goodSamples = 0;
-    // Drop fast (0.55x) so high-bitrate profiles (studio/music) shed congestion in 1–2 seconds.
-    const reduced = clampBitrate(roundBitrate(next.currentBitrate * 0.55), next);
+    next.postRecovery = false;
+    // Drop fast (0.45x on extreme Edge loss/RTT, 0.55x on severe for named profiles,
+    // 0.6x for generic unnamed profiles) so congestion clears in 1–3 seconds down to 8 kbps.
+    const factor = classification?.extreme
+      ? 0.45
+      : (next.hasNamedProfile ? 0.55 : 0.6);
+    const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor), next);
     next.currentBitrate = bweCap !== null ? Math.min(reduced, bweCap) : reduced;
     next.mode = "снижение";
     return next;
@@ -179,8 +218,8 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
 
   if (level === "degraded") {
     next.goodSamples = 0;
+    next.postRecovery = false;
     next.badSamples += 1;
-    // React on the VERY FIRST loss/inflation sample (0.78x) instead of waiting 4 seconds!
     const factor = next.badSamples >= 2 ? 0.72 : 0.8;
     const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor), next);
     next.currentBitrate = bweCap !== null ? Math.min(reduced, bweCap) : reduced;
@@ -201,12 +240,15 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
 
   if (level === "good") {
     next.goodSamples += 1;
-    // At 1-second sampling, recover smoothly every 3 clean seconds via AIMD.
-    if (next.goodSamples >= 3) {
+    const requiredSamples = next.postRecovery ? 2 : 3;
+    if (next.goodSamples >= requiredSamples) {
       next.goodSamples = 0;
-      const step = Math.max(4_000, roundStep(next.maxBitrate * 0.1));
+      const step = next.postRecovery && !next.hasNamedProfile
+        ? Math.max(7_000, Math.round((next.maxBitrate * 0.11) / 1_000) * 1_000)
+        : Math.max(4_000, roundStep(next.maxBitrate * 0.1));
       const candidate = clampBitrate(next.currentBitrate + step, next);
       next.currentBitrate = bweCap !== null ? Math.min(candidate, bweCap) : candidate;
+      if (next.currentBitrate >= next.maxBitrate) next.postRecovery = false;
       next.mode = next.currentBitrate >= next.maxBitrate ? "максимум" : "восстановление";
     } else if (next.currentBitrate >= next.maxBitrate) {
       next.mode = "максимум";
@@ -228,28 +270,68 @@ export async function configureAdaptiveBitrate(sender, profile, options = {}) {
     : getCallSettings().smartAutoBitrate;
   const bounds = bitrateBounds(profile);
   const existing = senderStates.get(sender);
+  const networkInitial = initialBitrateForNetwork(profile, options.connection ?? null, {
+    slowNetwork: Boolean(options.slowNetwork)
+  });
   const initialBitrate = enabled
     ? (options.preserveCurrent && existing
       ? clampBitrate(existing.currentBitrate, bounds)
-      : bounds.maxBitrate)
+      : networkInitial)
     : bounds.maxBitrate;
 
   const state = {
     ...bounds,
     profileId: profile?.id ?? "normal",
+    hasNamedProfile: Boolean(profile?.id),
     enabled,
     currentBitrate: initialBitrate,
     appliedBitrate: existing?.appliedBitrate ?? null,
     badSamples: 0,
     goodSamples: 0,
+    postRecovery: false,
     baselineRtt: existing?.baselineRtt ?? null,
-    mode: enabled ? (initialBitrate >= bounds.maxBitrate ? "максимум" : "удержание") : "фиксированный",
-    lastReason: "",
+    mode: enabled
+      ? (initialBitrate < bounds.maxBitrate ? "экономия" : "максимум")
+      : "фиксированный",
+    lastReason: enabled && initialBitrate < bounds.maxBitrate ? "медленная сеть" : "",
     prevCounters: existing?.prevCounters ?? null,
+    actualSentKbps: existing?.actualSentKbps ?? null,
+    actualRecvKbps: existing?.actualRecvKbps ?? null,
+    lastSample: existing?.lastSample ?? null,
+    changeCount: existing?.changeCount ?? 0,
+    minBitrateSeen: Math.min(existing?.minBitrateSeen ?? initialBitrate, initialBitrate),
+    maxBitrateSeen: Math.max(existing?.maxBitrateSeen ?? initialBitrate, initialBitrate),
+    sumBitrateSamples: existing?.sumBitrateSamples ?? 0,
+    sampleCount: existing?.sampleCount ?? 0,
+    lastApplyError: null,
+    onBitrateChange: typeof options.onBitrateChange === "function"
+      ? options.onBitrateChange
+      : (existing?.onBitrateChange ?? null),
     applying: false
   };
   senderStates.set(sender, state);
-  await applyBitrate(sender, state);
+  const applyResult = await applyBitrate(sender, state);
+  if (typeof state.onBitrateChange === "function") {
+    try {
+      state.onBitrateChange({
+        initial: true,
+        previousBitrate: existing?.currentBitrate ?? null,
+        nextBitrate: state.currentBitrate,
+        floorBitrate: state.floorBitrate,
+        maxBitrate: state.maxBitrate,
+        profileId: state.profileId,
+        mode: state.mode,
+        reason: state.lastReason || (options.slowNetwork ? "медленная сеть" : "старт"),
+        effectiveLoss: null,
+        rttMs: null,
+        jitterMs: null,
+        bweKbps: null,
+        actualSentKbps: state.actualSentKbps,
+        applied: applyResult.ok,
+        errorName: applyResult.errorName
+      });
+    } catch {}
+  }
   return state.currentBitrate;
 }
 
@@ -272,23 +354,49 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   let state = senderStates.get(sender);
   const bounds = bitrateBounds(profile);
   const profileId = profile?.id ?? "normal";
+  const hasNamedProfile = Boolean(profile?.id);
 
-  if (!state || state.maxBitrate !== bounds.maxBitrate || state.floorBitrate !== bounds.floorBitrate || state.profileId !== profileId) {
+  if (
+    !state ||
+    state.maxBitrate !== bounds.maxBitrate ||
+    state.floorBitrate !== bounds.floorBitrate ||
+    state.profileId !== profileId ||
+    state.hasNamedProfile !== hasNamedProfile
+  ) {
+    const startBitrate = enabled
+      ? initialBitrateForNetwork(profile, options.connection ?? null, { slowNetwork: Boolean(options.slowNetwork) })
+      : bounds.maxBitrate;
     state = {
       ...bounds,
       profileId,
+      hasNamedProfile,
       enabled,
-      currentBitrate: bounds.maxBitrate,
+      currentBitrate: startBitrate,
       appliedBitrate: state?.appliedBitrate ?? null,
       badSamples: 0,
       goodSamples: 0,
+      postRecovery: false,
       baselineRtt: state?.baselineRtt ?? null,
-      mode: enabled ? "максимум" : "фиксированный",
+      mode: enabled ? (startBitrate < bounds.maxBitrate ? "экономия" : "максимум") : "фиксированный",
       lastReason: "",
       prevCounters: state?.prevCounters ?? null,
+      actualSentKbps: state?.actualSentKbps ?? null,
+      actualRecvKbps: state?.actualRecvKbps ?? null,
+      lastSample: state?.lastSample ?? null,
+      changeCount: state?.changeCount ?? 0,
+      minBitrateSeen: Math.min(state?.minBitrateSeen ?? startBitrate, startBitrate),
+      maxBitrateSeen: Math.max(state?.maxBitrateSeen ?? startBitrate, startBitrate),
+      sumBitrateSamples: state?.sumBitrateSamples ?? 0,
+      sampleCount: state?.sampleCount ?? 0,
+      lastApplyError: null,
+      onBitrateChange: typeof options.onBitrateChange === "function"
+        ? options.onBitrateChange
+        : (state?.onBitrateChange ?? null),
       applying: false
     };
     senderStates.set(sender, state);
+  } else if (typeof options.onBitrateChange === "function") {
+    state.onBitrateChange = options.onBitrateChange;
   }
 
   state.enabled = enabled;
@@ -296,8 +404,30 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
     state.mode = "фиксированный";
     state.lastReason = "выключен в настройках";
     if (state.currentBitrate !== state.maxBitrate || state.appliedBitrate !== state.maxBitrate) {
+      const prev = state.currentBitrate;
       state.currentBitrate = state.maxBitrate;
-      await applyBitrate(sender, state);
+      const applyResult = await applyBitrate(sender, state);
+      if (prev !== state.currentBitrate && typeof state.onBitrateChange === "function") {
+        try {
+          state.onBitrateChange({
+            initial: false,
+            previousBitrate: prev,
+            nextBitrate: state.currentBitrate,
+            floorBitrate: state.floorBitrate,
+            maxBitrate: state.maxBitrate,
+            profileId: state.profileId,
+            mode: state.mode,
+            reason: state.lastReason,
+            effectiveLoss: null,
+            rttMs: null,
+            jitterMs: null,
+            bweKbps: null,
+            actualSentKbps: state.actualSentKbps,
+            applied: applyResult.ok,
+            errorName: applyResult.errorName
+          });
+        } catch {}
+      }
     }
     return state.currentBitrate;
   }
@@ -306,6 +436,9 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
 
   const { sample, counters } = extractSmartSenderSample(reports, state.prevCounters);
   state.prevCounters = counters;
+  state.lastSample = sample;
+  if (sample.actualSentKbps !== null) state.actualSentKbps = sample.actualSentKbps;
+  if (sample.actualRecvKbps !== null) state.actualRecvKbps = sample.actualRecvKbps;
 
   // Update adaptive baseline RTT (fast down on lower RTT, very slow drift up so
   // route changes settle without hiding sudden bufferbloat spikes).
@@ -322,13 +455,42 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   const next = nextSmartAdaptiveBitrate(state, classification, sample.availableOutgoingBitrate);
   state.badSamples = next.badSamples;
   state.goodSamples = next.goodSamples;
+  state.postRecovery = next.postRecovery;
   state.mode = next.mode;
   state.lastReason = classification.reason;
 
+  const previousBitrate = state.currentBitrate;
   if (next.currentBitrate !== state.currentBitrate) {
     state.currentBitrate = next.currentBitrate;
-    await applyBitrate(sender, state);
+    state.changeCount += 1;
+    state.minBitrateSeen = Math.min(state.minBitrateSeen, state.currentBitrate);
+    state.maxBitrateSeen = Math.max(state.maxBitrateSeen, state.currentBitrate);
+    const applyResult = await applyBitrate(sender, state);
+    if (typeof state.onBitrateChange === "function") {
+      try {
+        state.onBitrateChange({
+          initial: false,
+          previousBitrate,
+          nextBitrate: state.currentBitrate,
+          floorBitrate: state.floorBitrate,
+          maxBitrate: state.maxBitrate,
+          profileId: state.profileId,
+          mode: state.mode,
+          reason: state.lastReason,
+          effectiveLoss: classification.effectiveLoss,
+          rttMs: rtt !== null ? Math.round(rtt * 1000) : null,
+          jitterMs: sample.jitter !== null ? Math.round(sample.jitter * 1000) : null,
+          bweKbps: sample.availableOutgoingBitrate !== null ? Math.round(sample.availableOutgoingBitrate / 1000) : null,
+          actualSentKbps: state.actualSentKbps,
+          applied: applyResult.ok,
+          errorName: applyResult.errorName
+        });
+      } catch {}
+    }
   }
+
+  state.sumBitrateSamples += state.currentBitrate;
+  state.sampleCount += 1;
   return state.currentBitrate;
 }
 
@@ -339,6 +501,7 @@ export function markBitrateNetworkRecovered(sender) {
   // near maximum and reset baselineRtt for the new route.
   state.badSamples = 0;
   state.goodSamples = 0;
+  state.postRecovery = true;
   state.baselineRtt = null;
   state.prevCounters = null;
   if (!state.enabled) return;
@@ -356,10 +519,22 @@ export function getAdaptiveBitrateSnapshot(sender) {
   return {
     enabled: state.enabled,
     currentBitrate: state.currentBitrate,
+    appliedBitrate: state.appliedBitrate,
     floorBitrate: state.floorBitrate,
     maxBitrate: state.maxBitrate,
+    profileId: state.profileId,
     mode: state.mode,
-    reason: state.lastReason
+    reason: state.lastReason,
+    actualSentKbps: state.actualSentKbps,
+    actualRecvKbps: state.actualRecvKbps,
+    bweKbps: state.lastSample?.availableOutgoingBitrate != null
+      ? Math.round(state.lastSample.availableOutgoingBitrate / 1000)
+      : null,
+    changeCount: state.changeCount,
+    minBitrateSeen: state.minBitrateSeen,
+    maxBitrateSeen: state.maxBitrateSeen,
+    avgBitrate: state.sampleCount > 0 ? Math.round(state.sumBitrateSamples / state.sampleCount) : state.currentBitrate,
+    lastApplyError: state.lastApplyError
   };
 }
 
@@ -401,8 +576,12 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
   let inboundJitter = null;
   let remotePacketsLost = null;
   let outboundPacketsSent = null;
+  let outboundBytesSent = null;
+  let outboundTimestamp = null;
   let inboundPacketsReceived = null;
   let inboundPacketsLost = null;
+  let inboundBytesReceived = null;
+  let inboundTimestamp = null;
 
   for (const report of reports.values()) {
     const kind = report.kind ?? report.mediaType;
@@ -418,6 +597,10 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
     } else if (report.type === "outbound-rtp" && kind === "audio" && !report.isRemote) {
       const sent = finiteNumber(report.packetsSent);
       if (sent !== null && sent >= 0) outboundPacketsSent = sent;
+      const bytes = finiteNumber(report.bytesSent);
+      if (bytes !== null && bytes >= 0) outboundBytesSent = bytes;
+      const ts = finiteNumber(report.timestamp);
+      if (ts !== null && ts > 0) outboundTimestamp = ts;
     } else if (report.type === "inbound-rtp" && kind === "audio" && !report.isRemote) {
       const rx = finiteNumber(report.packetsReceived);
       if (rx !== null && rx >= 0) inboundPacketsReceived = rx;
@@ -425,6 +608,10 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
       if (lost !== null && lost >= 0) inboundPacketsLost = lost;
       const j = finiteNumber(report.jitter);
       if (j !== null && j >= 0) inboundJitter = j;
+      const bytes = finiteNumber(report.bytesReceived);
+      if (bytes !== null && bytes >= 0) inboundBytesReceived = bytes;
+      const ts = finiteNumber(report.timestamp);
+      if (ts !== null && ts > 0) inboundTimestamp = ts;
     } else if (report.type === "candidate-pair" && (report.selected || (report.nominated && report.state === "succeeded"))) {
       const rtt = finiteNumber(report.currentRoundTripTime);
       if (rtt !== null && rtt >= 0) pairRtt = rtt;
@@ -460,11 +647,45 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
     if (total >= 5) inboundLossRate = Math.min(1, dLost / total);
   }
 
+  let actualSentKbps = null;
+  if (
+    prevCounters &&
+    outboundBytesSent !== null &&
+    prevCounters.outboundBytesSent !== null &&
+    outboundTimestamp !== null &&
+    prevCounters.outboundTimestamp !== null
+  ) {
+    const dtSec = (outboundTimestamp - prevCounters.outboundTimestamp) / 1000;
+    const dBytes = Math.max(0, outboundBytesSent - prevCounters.outboundBytesSent);
+    if (dtSec >= 0.25) {
+      actualSentKbps = Math.round((dBytes * 8) / (dtSec * 1000));
+    }
+  }
+
+  let actualRecvKbps = null;
+  if (
+    prevCounters &&
+    inboundBytesReceived !== null &&
+    prevCounters.inboundBytesReceived !== null &&
+    inboundTimestamp !== null &&
+    prevCounters.inboundTimestamp !== null
+  ) {
+    const dtSec = (inboundTimestamp - prevCounters.inboundTimestamp) / 1000;
+    const dBytes = Math.max(0, inboundBytesReceived - prevCounters.inboundBytesReceived);
+    if (dtSec >= 0.25) {
+      actualRecvKbps = Math.round((dBytes * 8) / (dtSec * 1000));
+    }
+  }
+
   const counters = {
     remotePacketsLost,
     outboundPacketsSent,
+    outboundBytesSent,
+    outboundTimestamp,
     inboundPacketsReceived,
-    inboundPacketsLost
+    inboundPacketsLost,
+    inboundBytesReceived,
+    inboundTimestamp
   };
 
   return {
@@ -474,7 +695,9 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
       inboundLossRate,
       roundTripTime: roundTripTime ?? pairRtt,
       jitter: remoteJitter ?? inboundJitter,
-      availableOutgoingBitrate
+      availableOutgoingBitrate,
+      actualSentKbps,
+      actualRecvKbps
     },
     counters
   };
@@ -487,15 +710,17 @@ async function applyBitrate(sender, state) {
     const encodings = Array.isArray(parameters.encodings) && parameters.encodings.length
       ? parameters.encodings.map((encoding) => ({ ...encoding }))
       : [{}];
+    // Never add non-standard or WebKit-restricted keys (such as priority):
+    // Safari rejects the entire setParameters() call if an unsupported field is present.
     encodings[0].maxBitrate = state.currentBitrate;
-    // Enable DTX/priority hints when supported to save bandwidth during silence on Edge/2G.
-    if ("priority" in encodings[0] || encodings[0].priority === undefined) {
-      encodings[0].priority = "high";
-    }
     await sender.setParameters({ ...parameters, encodings });
     state.appliedBitrate = state.currentBitrate;
-  } catch {
-    // Some WebKit versions restrict live setParameters; never interrupt a call.
+    state.lastApplyError = null;
+    return { ok: true, errorName: null };
+  } catch (error) {
+    const errorName = typeof error?.name === "string" ? error.name : "Error";
+    state.lastApplyError = errorName;
+    return { ok: false, errorName };
   } finally {
     state.applying = false;
   }

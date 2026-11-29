@@ -6,13 +6,16 @@ export function createRecoveryGate(cooldownMs = 11_000) {
   let callId = null;
   let lastAttemptAt = -Infinity;
   return {
-    admit(id, now = Date.now()) {
+    admit(id, now = Date.now(), customCooldownMs = null) {
       if (!id) return false;
       if (id !== callId) {
         callId = id;
         lastAttemptAt = -Infinity;
       }
-      if (now - lastAttemptAt < cooldownMs) return false;
+      const effectiveCooldown = Number.isFinite(customCooldownMs) && customCooldownMs > 0
+        ? customCooldownMs
+        : cooldownMs;
+      if (now - lastAttemptAt < effectiveCooldown) return false;
       lastAttemptAt = now;
       return true;
     },

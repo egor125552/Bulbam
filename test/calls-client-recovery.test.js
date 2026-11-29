@@ -389,7 +389,7 @@ test("audio calls buffer short drops, soft-restart ICE, then rebuild with fresh 
   expect(first.restartIceCalls).toBeGreaterThanOrEqual(1);
   expect(iceFetches).toBeGreaterThanOrEqual(2);
   expect(signalBodies.filter((signal) => signal.kind === "offer").at(-1).payload.recoveryMode).toBe("ice-restart");
-  expect(first.receiver.jitterBufferTarget).toBe(300);
+  expect(first.receiver.jitterBufferTarget).toBe(240);
 
   first.emitConnection("connected", "connected");
   await vi.advanceTimersByTimeAsync(16_500);

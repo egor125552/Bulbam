@@ -6,6 +6,11 @@ const RETRYABLE_STATUSES = new Set([408, 502, 503, 504]);
 const RETRY_DELAYS_MS = [450, 1100];
 const SLOW_RETRY_DELAYS_MS = [850, 2200];
 let observedSlowNetworkUntil = 0;
+let observedHttpRttMs = 0;
+
+export function getObservedHttpRttMs() {
+  return observedHttpRttMs;
+}
 
 export function isSlowNetwork() {
   try {
@@ -110,15 +115,20 @@ export async function api(path, options = {}) {
   }
 
   if (lastNetworkError || !response) {
-    observedSlowNetworkUntil = Date.now() + 90_000;
+    observedSlowNetworkUntil = Date.now() + 120_000;
     const error = lastNetworkError || new Error("Сеть недоступна.");
     logDiagnostic("Сервер", "сбой сети", operation);
     logTraceEvent('Ошибки','API ошибка транспорта',diagnosticErrorName(error),{durationMs:Date.now()-started});
     throw error;
   }
   const elapsedMs = Date.now() - started;
-  if (elapsedMs >= 2_500) {
-    observedSlowNetworkUntil = Date.now() + 90_000;
+  observedHttpRttMs = observedHttpRttMs > 0
+    ? Math.round(observedHttpRttMs * 0.65 + elapsedMs * 0.35)
+    : elapsedMs;
+  if (elapsedMs >= 1_500) {
+    observedSlowNetworkUntil = Date.now() + 120_000;
+  } else if (elapsedMs <= 350 && observedHttpRttMs <= 400) {
+    observedSlowNetworkUntil = 0;
   }
   logApiResult(operation, response.status, elapsedMs);
   logTraceEvent('Сеть','API заголовки получены','',{status:response.status,durationMs:elapsedMs});

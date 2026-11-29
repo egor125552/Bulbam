@@ -8,6 +8,7 @@ let heartbeatTimer = null;
 let refreshTimer = null;
 let startupTimer = null;
 let requestInFlight = false;
+let heartbeatInFlight = false;
 let generation = 0;
 let statusList = [];
 let sharePresence = true;
@@ -15,6 +16,32 @@ let settingsLoaded = false;
 
 function isCallActive() {
   return typeof document !== "undefined" && document.documentElement?.dataset?.bulbamCallActive === "true";
+}
+
+function scheduleHeartbeat(currentGeneration) {
+  clearTimeout(heartbeatTimer);
+  heartbeatTimer = null;
+  if (!accountId || currentGeneration !== generation) return;
+  const delayMs = isSlowNetwork() ? 45_000 : 20_000;
+  heartbeatTimer = setTimeout(async () => {
+    heartbeatTimer = null;
+    if (currentGeneration !== generation || !accountId) return;
+    await heartbeat();
+    scheduleHeartbeat(currentGeneration);
+  }, delayMs);
+}
+
+function scheduleRefresh(currentGeneration) {
+  clearTimeout(refreshTimer);
+  refreshTimer = null;
+  if (!accountId || currentGeneration !== generation) return;
+  const delayMs = isSlowNetwork() ? 45_000 : 15_000;
+  refreshTimer = setTimeout(async () => {
+    refreshTimer = null;
+    if (currentGeneration !== generation || !accountId) return;
+    await refreshPresence();
+    scheduleRefresh(currentGeneration);
+  }, delayMs);
 }
 
 export function setupPresence() {
@@ -55,8 +82,8 @@ export function setupPresence() {
   window.addEventListener("bulbam:account-changed", (event) => {
     generation++;
     clearTimeout(startupTimer);
-    clearInterval(heartbeatTimer);
-    clearInterval(refreshTimer);
+    clearTimeout(heartbeatTimer);
+    clearTimeout(refreshTimer);
     startupTimer=null;
     heartbeatTimer=null;
     refreshTimer=null;
@@ -70,15 +97,13 @@ export function setupPresence() {
       return;
     }
     const currentGeneration=generation;
-    const startDelay = isSlowNetwork() ? 1_400 : 350;
+    const startDelay = isSlowNetwork() ? 3_500 : 450;
     startupTimer = setTimeout(() => {
       startupTimer = null;
       if (currentGeneration !== generation || !accountId) return;
-      void heartbeat();
-      void refreshPresence();
+      void heartbeat().finally(() => scheduleHeartbeat(currentGeneration));
+      void refreshPresence().finally(() => scheduleRefresh(currentGeneration));
     }, startDelay);
-    heartbeatTimer=setInterval(()=>void heartbeat(),20000);
-    refreshTimer=setInterval(()=>void refreshPresence(),15000);
   });
 
   window.addEventListener("bulbam:call-activity-changed", (event) => {
@@ -109,14 +134,17 @@ export function setupPresence() {
 
 async function heartbeat(visible=document.visibilityState==="visible") {
   if (!accountId)return;
-  if (visible && isCallActive()) return;
+  if (visible && (isCallActive() || heartbeatInFlight)) return;
   if (visible && typeof navigator !== "undefined" && navigator.onLine === false) return;
+  if (visible) heartbeatInFlight = true;
   try {
     await api("/api/v1/presence/heartbeat", {
       method:"PUT",keepalive:!visible,body:JSON.stringify({visible}),retries:0
     });
   } catch {
     // Foreground lease expires automatically when the connection is lost.
+  } finally {
+    if (visible) heartbeatInFlight = false;
   }
 }
 

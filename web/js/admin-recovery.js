@@ -1,5 +1,5 @@
 import { openSettingsScreen } from "./settings-screens.js";
-import { api, deviceName } from "./api.js";
+import { api, deviceName, isSlowNetwork } from "./api.js";
 import { announce, getCurrentAccount, showSignedIn } from "./ui.js";
 import { loadSessions } from "./sessions.js";
 import { showRecoveryCodes } from "./auth.js";
@@ -245,26 +245,62 @@ export function setupAdminRecovery(){
     }
     document.querySelector("#admin-recovery-help")?.close();
   });
-  window.addEventListener("bulbam:account-changed",()=>{
-    void refreshQueue();
-    if(!isManagerAccount())return;
-    const url=new URL(location.href);
-    if(url.searchParams.get("reviewRecovery")!=="1")return;
-    openSettingsScreen("security");
-    document.querySelector("#admin-recovery-queue-title")?.focus();
-    url.searchParams.delete("reviewRecovery");
-    history.replaceState(null,"",url.pathname+url.search+url.hash);
-  });
+  let startupQueueTimer = null;
+  let backgroundQueueTimer = null;
   let lastReturnSyncAt = 0;
   const isCallActive = () =>
     typeof document !== "undefined" && document.documentElement?.dataset?.bulbamCallActive === "true";
+
+  const scheduleBackgroundQueuePoll = () => {
+    clearTimeout(backgroundQueueTimer);
+    backgroundQueueTimer = null;
+    if (!isManagerAccount()) return;
+    const delayMs = isSlowNetwork() ? 120_000 : 60_000;
+    backgroundQueueTimer = setTimeout(async () => {
+      backgroundQueueTimer = null;
+      if (isManagerAccount() && !isCallActive() && document.visibilityState === "visible") {
+        await refreshQueue();
+      }
+      scheduleBackgroundQueuePoll();
+    }, delayMs);
+  };
+
+  window.addEventListener("bulbam:account-changed",()=>{
+    clearTimeout(startupQueueTimer);
+    clearTimeout(backgroundQueueTimer);
+    startupQueueTimer = null;
+    backgroundQueueTimer = null;
+    const area=document.querySelector("#admin-recovery-queue");
+    const authorized=isManagerAccount();
+    if(area)area.hidden=!authorized;
+    if(!authorized)return;
+    const url=new URL(location.href);
+    if(url.searchParams.get("reviewRecovery")==="1"){
+      void refreshQueue();
+      openSettingsScreen("security");
+      document.querySelector("#admin-recovery-queue-title")?.focus();
+      url.searchParams.delete("reviewRecovery");
+      history.replaceState(null,"",url.pathname+url.search+url.hash);
+      scheduleBackgroundQueuePoll();
+      return;
+    }
+    // Defer admin recovery queue lookup at startup so chats and messages get full bandwidth on Edge.
+    startupQueueTimer = setTimeout(() => {
+      startupQueueTimer = null;
+      if (isManagerAccount() && !isCallActive()) void refreshQueue();
+      scheduleBackgroundQueuePoll();
+    }, isSlowNetwork() ? 10_000 : 3_500);
+  });
   const syncOnReturn=()=>{
     if (isCallActive()) return;
     const now = Date.now();
-    if (now - lastReturnSyncAt < 1500) return;
+    if (now - lastReturnSyncAt < 15_000) return;
     lastReturnSyncAt = now;
     if(pending)void checkStatus(true);
-    if(isManagerAccount())void refreshQueue();
+    if(isManagerAccount()){
+      const dialog = document.querySelector("#settings-dialog");
+      if (dialog?.open) void refreshQueue();
+    }
   };
   document.addEventListener("visibilitychange",()=>{
     if(document.visibilityState==="visible")syncOnReturn();
@@ -295,12 +331,10 @@ export function setupAdminRecovery(){
   window.addEventListener("bulbam:admin-recovery-updated",()=>{
     if(isManagerAccount())void refreshQueue();
   });
+  window.addEventListener("bulbam:settings-screen-opened",(event)=>{
+    if(event.detail?.id==="security" && isManagerAccount())void refreshQueue();
+  });
   // Never refresh on every settings click: that destroyed the confirmation
   // checkbox right after VoiceOver activated it.
   document.querySelector("#settings-button")?.addEventListener("click",()=>void refreshQueue());
-  document.addEventListener("click",(event)=>{
-    const button=event.target?.closest?.('[data-open-settings="security"]');
-    if(button && isManagerAccount())void refreshQueue();
-  });
-  setInterval(()=>{if(isManagerAccount() && !isCallActive())void refreshQueue();},30000);
 }

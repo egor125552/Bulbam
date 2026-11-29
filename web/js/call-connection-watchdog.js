@@ -4,13 +4,16 @@ export function createCallConnectionWatchdog(onTimeout, timeoutMs = 12_000) {
   let timer = null;
   let generation = 0;
   return {
-    arm(callId) {
+    arm(callId, customTimeoutMs = null) {
       if (timer !== null) return;
+      const effectiveTimeout = Number.isFinite(customTimeoutMs) && customTimeoutMs > 0
+        ? customTimeoutMs
+        : timeoutMs;
       const token = ++generation;
       timer = setTimeout(() => {
         timer = null;
         if (generation === token) onTimeout(callId);
-      }, timeoutMs);
+      }, effectiveTimeout);
     },
     disarm() {
       ++generation;

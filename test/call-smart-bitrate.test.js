@@ -5,30 +5,76 @@ import {
   classifySmartSenderNetwork,
   configureAdaptiveBitrate,
   getAdaptiveBitrateSnapshot,
+  initialBitrateForNetwork,
   stepAdaptiveBitrateWithStats
 } from "../web/js/call-bitrate-controller.js";
 
-function makeFakeSender() {
+function makeFakeSender({ rejectUnsupportedEncodingFields = false } = {}) {
   let params = { encodings: [{}] };
+  let lastSetParams = null;
   return {
     getParameters: () => structuredClone(params),
     setParameters: async (next) => {
+      if (rejectUnsupportedEncodingFields && next?.encodings?.some((enc) => "priority" in enc || "networkPriority" in enc)) {
+        throw new TypeError("WebKit unsupported encoding parameter: priority");
+      }
+      lastSetParams = structuredClone(next);
       params = structuredClone(next);
     },
-    currentApplied: () => params.encodings[0]?.maxBitrate ?? null
+    currentApplied: () => params.encodings[0]?.maxBitrate ?? null,
+    lastSetParams: () => lastSetParams
   };
 }
 
 describe("smart auto-bitrate across all 4 Bulbam audio profiles", () => {
-  test("provides Edge/2G survival floors for normal, clean, studio, and music profiles", () => {
-    expect(bitrateBounds(AUDIO_PROFILES.normal)).toEqual({ floorBitrate: 10_000, maxBitrate: 64_000 });
-    expect(bitrateBounds(AUDIO_PROFILES.clean)).toEqual({ floorBitrate: 12_000, maxBitrate: 80_000 });
-    expect(bitrateBounds(AUDIO_PROFILES.studio)).toEqual({ floorBitrate: 16_000, maxBitrate: 128_000 });
-    expect(bitrateBounds(AUDIO_PROFILES.music)).toEqual({ floorBitrate: 20_000, maxBitrate: 192_000 });
+  test("provides 8 kbps Edge/2G survival floors for normal, clean, studio, and music profiles", () => {
+    expect(bitrateBounds(AUDIO_PROFILES.normal)).toEqual({ floorBitrate: 8_000, maxBitrate: 64_000 });
+    expect(bitrateBounds(AUDIO_PROFILES.clean)).toEqual({ floorBitrate: 8_000, maxBitrate: 80_000 });
+    expect(bitrateBounds(AUDIO_PROFILES.studio)).toEqual({ floorBitrate: 8_000, maxBitrate: 128_000 });
+    expect(bitrateBounds(AUDIO_PROFILES.music)).toEqual({ floorBitrate: 8_000, maxBitrate: 192_000 });
+  });
+
+  test("drops all the way down to 8 kbps under severe Edge packet loss and emits telemetry changes", async () => {
+    const sender = makeFakeSender({ rejectUnsupportedEncodingFields: true });
+    const profile = AUDIO_PROFILES.normal;
+    const events = [];
+    await configureAdaptiveBitrate(sender, profile, {
+      enabled: true,
+      onBitrateChange: (event) => events.push(event)
+    });
+    expect(sender.currentApplied()).toBe(64_000);
+    // Safari WebKit compatibility: never write unsupported encoding fields like priority!
+    expect(sender.lastSetParams().encodings[0]).toEqual({ maxBitrate: 64_000 });
+
+    // Severe Edge loss (22% loss + 1.3s RTT) over consecutive steps drops cleanly to 8 kbps floor
+    let current = 64_000;
+    for (let i = 0; i < 4; i += 1) {
+      current = await stepAdaptiveBitrateWithStats(sender, profile, new Map([
+        ["rem", { type: "remote-inbound-rtp", kind: "audio", fractionLost: 0.22, roundTripTime: 1.35, jitter: 0.09 }],
+        ["out", { type: "outbound-rtp", kind: "audio", bytesSent: 4_000 * (i + 1), timestamp: 1_000 * (i + 1) }],
+        ["in", { type: "inbound-rtp", kind: "audio", packetsReceived: 50 * (i + 1), packetsLost: 10 * (i + 1), bytesReceived: 3_500 * (i + 1), timestamp: 1_000 * (i + 1) }]
+      ]), { enabled: true });
+    }
+
+    expect(current).toBe(8_000);
+    expect(sender.currentApplied()).toBe(8_000);
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    expect(events.at(-1).nextBitrate).toBe(8_000);
+    const snap = getAdaptiveBitrateSnapshot(sender);
+    expect(snap.currentBitrate).toBe(8_000);
+    expect(snap.actualSentKbps).toBeGreaterThan(0);
+    expect(snap.actualRecvKbps).toBeGreaterThan(0);
+  });
+
+  test("starts conservatively at 12-16 kbps on detected slow networks (Edge/Safari)", () => {
+    expect(initialBitrateForNetwork(AUDIO_PROFILES.normal, { effectiveType: "slow-2g" })).toBe(12_000);
+    expect(initialBitrateForNetwork(AUDIO_PROFILES.normal, null, { slowNetwork: true })).toBe(16_000);
+    expect(initialBitrateForNetwork(AUDIO_PROFILES.studio, null, { slowNetwork: true })).toBe(16_000);
+    expect(initialBitrateForNetwork(AUDIO_PROFILES.music, { effectiveType: "2g", rtt: 900 })).toBe(16_000);
   });
 
   test("reacts immediately to Safari/WebKit inbound loss fallback even when remote-inbound-rtp is missing", async () => {
-    const sender = makeFakeSender();
+    const sender = makeFakeSender({ rejectUnsupportedEncodingFields: true });
     const profile = AUDIO_PROFILES.music;
     await configureAdaptiveBitrate(sender, profile, { enabled: true });
     expect(sender.currentApplied()).toBe(192_000);
@@ -67,7 +113,7 @@ describe("smart auto-bitrate across all 4 Bulbam audio profiles", () => {
   });
 
   test("caps outgoing bitrate cleanly under low browser BWE (Edge 2G) and recovers smoothly when clear", async () => {
-    const sender = makeFakeSender();
+    const sender = makeFakeSender({ rejectUnsupportedEncodingFields: true });
     const profile = AUDIO_PROFILES.studio;
     await configureAdaptiveBitrate(sender, profile, { enabled: true });
 
@@ -77,7 +123,7 @@ describe("smart auto-bitrate across all 4 Bulbam audio profiles", () => {
       ["rem", { type: "remote-inbound-rtp", kind: "audio", fractionLost: 0, roundTripTime: 0.25 }]
     ]), { enabled: true });
     expect(capped).toBeLessThanOrEqual(22_000);
-    expect(capped).toBeGreaterThanOrEqual(16_000);
+    expect(capped).toBeGreaterThanOrEqual(8_000);
 
     // Network clears (high BWE, 0% loss) -> after 3 clean samples bitrate climbs back up!
     let current = capped;
@@ -91,7 +137,7 @@ describe("smart auto-bitrate across all 4 Bulbam audio profiles", () => {
   });
 
   test("respects disabled toggle and locks back to profile maximum immediately", async () => {
-    const sender = makeFakeSender();
+    const sender = makeFakeSender({ rejectUnsupportedEncodingFields: true });
     const profile = AUDIO_PROFILES.clean;
     await configureAdaptiveBitrate(sender, profile, { enabled: true });
 

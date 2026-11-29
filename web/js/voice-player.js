@@ -1,4 +1,5 @@
 import {logDiagnostic,logTraceEvent} from "./diagnostics-log.js";
+import { isSlowNetwork } from "./api.js";
 import { explainVoicePlaybackError } from "./voice-playback-diagnostics.js";
 import { announce, getCurrentAccount } from "./ui.js";
 import { effectiveVoicePositionMs, voiceSeekTargetMs } from "./voice-position.js";
@@ -49,9 +50,10 @@ export function renderVoiceMessage(message, mine) {
 
   // Keep the actual media engine outside the message subtree. Messenger rerenders can
   // rebuild message cards without destroying a playing HTMLMediaElement on Safari.
+  // Never eagerly set src / preload='metadata' for chat history items: on slow Edge
+  // links that fires dozens of competing audio fetches the instant a chat opens.
   const audio = document.createElement("audio");
-  audio.preload = "metadata";
-  audio.src = voice.localUrl || voiceUrl(message);
+  audio.preload = "none";
   audio.hidden = true;
   audio.setAttribute("aria-hidden", "true");
   audio.tabIndex = -1;
@@ -107,6 +109,7 @@ export function renderVoiceMessage(message, mine) {
     buffering: false,
     objectUrl: null,
     preparedSource: false,
+    sourceAttached: false,
     pendingCleanupGeneration: 0,
     disposing: false
   };
@@ -178,8 +181,8 @@ export function renderVoiceMessage(message, mine) {
     if (!controller.disposing) void handleEnded(controller);
   });
   audio.addEventListener("error", () => {
+    if (controller.disposing || !controller.sourceAttached) return;
     logTraceEvent('Ошибки','ошибка проигрывателя','',{status:Number(audio.error?.code)||0});
-    if (controller.disposing) return;
     stopHeartbeat(controller);
     const reason=explainVoicePlaybackError(audio.error?.code);
     // Cached data may be damaged or truncated. The next user tap retries
@@ -189,6 +192,7 @@ export function renderVoiceMessage(message, mine) {
       controller.objectUrl=null;
       controller.audio.src=controller.message.voice.localUrl || voiceUrl(controller.message);
       controller.preparedSource=true;
+      controller.sourceAttached=true;
     }
     announce(reason);
   });
@@ -255,8 +259,9 @@ export async function restoreVoicePlaybackState(states) {
   for (const state of states) {
     const controller = controllers.get(state.messageId);
     if (!controller) continue;
+    ensureAudioSource(controller);
     if (Math.abs(controller.audio.currentTime - state.currentTime) > 0.25) {
-      controller.audio.currentTime = state.currentTime;
+      try { controller.audio.currentTime = state.currentTime; } catch {}
     }
     controller.audio.playbackRate = state.playbackRate;
     if (state.playing && controller.audio.paused) {
@@ -290,9 +295,17 @@ function disposeController(controller) {
   if (controller.objectUrl) URL.revokeObjectURL(controller.objectUrl);
 }
 
+function ensureAudioSource(controller) {
+  if (controller.sourceAttached) return;
+  controller.sourceAttached = true;
+  controller.audio.preload = "auto";
+  controller.audio.src = controller.objectUrl || controller.message.voice.localUrl || voiceUrl(controller.message);
+}
+
 async function togglePlayback(controller) {
   if (controller.audio.paused) {
     await prepareCachedSource(controller);
+    ensureAudioSource(controller);
     await pauseOtherPlayers(controller.message.messageId);
     const startMs = effectiveVoicePositionMs(
       controller.audio.currentTime,
@@ -320,7 +333,9 @@ async function prepareCachedSource(controller) {
     const blob = await cached.blob();
     controller.objectUrl = URL.createObjectURL(blob);
     const position = controller.audio.currentTime;
+    controller.audio.preload = "auto";
     controller.audio.src = controller.objectUrl;
+    controller.sourceAttached = true;
     controller.audio.currentTime = position;
   } catch {
     // Streaming remains available when Cache Storage is unavailable.
@@ -429,6 +444,7 @@ async function handleEnded(controller) {
 }
 
 async function prefetchNextVoice(messageId) {
+  if (isSlowNetwork()) return;
   const index = messageSequence.findIndex((entry) => entry.messageId === messageId);
   const next = messageSequence[index + 1];
   if (next?.kind !== "voice") return;

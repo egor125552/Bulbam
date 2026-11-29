@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { api, isSlowNetwork } from "./api.js";
 import { announce } from "./ui.js";
 
 const BITRATE_KEY = "bulbam.voice.bitrate";
@@ -12,6 +12,8 @@ let bitrateSelect = null;
 let shareCheckbox = null;
 let currentAccountId = null;
 let settingsGeneration = 0;
+let shareSettingLoaded = false;
+let deferredLoadTimer = null;
 
 export function setupVoiceSettings() {
   bitrateSelect = document.querySelector("#voice-bitrate");
@@ -37,8 +39,20 @@ export function setupVoiceSettings() {
     shareCheckbox.addEventListener("change", () => void setShareListening(shareCheckbox.checked));
   }
 
+  window.addEventListener("bulbam:settings-screen-opened", (event) => {
+    const screenId = event.detail?.id;
+    if ((screenId === "general" || screenId === "audio") && currentAccountId && !shareSettingLoaded) {
+      clearTimeout(deferredLoadTimer);
+      deferredLoadTimer = null;
+      void loadShareSetting(currentAccountId, settingsGeneration);
+    }
+  });
+
   window.addEventListener("bulbam:account-changed", (event) => {
     const generation = ++settingsGeneration;
+    clearTimeout(deferredLoadTimer);
+    deferredLoadTimer = null;
+    shareSettingLoaded = false;
     const account = event.detail?.account ?? null;
     currentAccountId = account?.userId ?? null;
 
@@ -55,9 +69,15 @@ export function setupVoiceSettings() {
     shareListening = cached === null ? true : cached !== "false";
     if (shareCheckbox) {
       shareCheckbox.checked = shareListening;
-      shareCheckbox.disabled = true;
+      shareCheckbox.disabled = false;
     }
-    void loadShareSetting(currentAccountId, generation);
+    const targetAccountId = currentAccountId;
+    deferredLoadTimer = setTimeout(() => {
+      deferredLoadTimer = null;
+      const callActive = typeof document !== "undefined" && document.documentElement?.dataset?.bulbamCallActive === "true";
+      if (generation !== settingsGeneration || targetAccountId !== currentAccountId || shareSettingLoaded || callActive) return;
+      void loadShareSetting(targetAccountId, generation);
+    }, isSlowNetwork() ? 15_000 : 6_000);
   });
 }
 
@@ -91,6 +111,7 @@ async function loadShareSetting(accountId, generation) {
   try {
     const result = await api("/api/v1/voice/settings");
     if (generation !== settingsGeneration || accountId !== currentAccountId) return;
+    shareSettingLoaded = true;
     shareListening = result.shareListening !== false;
     localStorage.setItem(shareKey(accountId), String(shareListening));
     if (shareCheckbox) shareCheckbox.checked = shareListening;

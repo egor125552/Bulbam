@@ -15,12 +15,17 @@ export function createIceCandidateBatcher({
   let epoch = 0;
   let flushedInEpoch = false;
 
+  function resolveWindowMs() {
+    const resolved = typeof windowMs === "function" ? windowMs() : windowMs;
+    return Number.isFinite(resolved) && resolved >= 0 ? resolved : 90;
+  }
+
   function schedule() {
     if (timer !== null) return;
     timer = setTimer(() => {
       timer = null;
       void flushNow();
-    }, windowMs);
+    }, resolveWindowMs());
   }
 
   function push(item) {

@@ -18,9 +18,10 @@ const ALLOWED = new Set([
   "восстановление", "восстановление пропущено", "восстановление не удалось", "сеть недоступна",
   "проверка качества", "запрос TURN", "TURN недоступен", "TURN не дал relay", "пользовательский режим TURN",
   "пауза сигналов", "ошибка опроса", "устройство вернулось",
-  "новый звонок", "состояние звонка", "очистка звонка", "смена аккаунта", "профайлер", "буфер звука"
+  "новый звонок", "состояние звонка", "очистка звонка", "смена аккаунта", "профайлер", "буфер звука",
+  "автобитрейт", "автобитрейт ошибка", "телеметрия", "итог звонка", "восстановление отменено", "предобработка ответа"
 ]);
-const SAFE_DETAILS = /^[a-zа-яё0-9№ :(),./+_=-]{0,90}$/iu;
+const SAFE_DETAILS = /^[a-zа-яё0-9№ :(),./+_=%\->]{0,180}$/iu;
 
 export function startCallTrace(direction) {
   callNumber++;
@@ -29,7 +30,7 @@ export function startCallTrace(direction) {
 
 export function logCallEvent(event, detail = "") {
   if (!ALLOWED.has(event)) return;
-  const safe = String(detail).slice(0, 90);
+  const safe = String(detail).slice(0, 180);
   const sanitized = SAFE_DETAILS.test(safe) && !/\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f]{8}-[0-9a-f-]{27,}|(?:^|\s)(?:turn|stun):|candidate|secret|token|password|username|sdp|authorization|credential/i.test(safe) ? safe : "[данные скрыты]";
   const stamp = new Date().toLocaleTimeString("ru-RU", { hour12: false });
   entries.push(`${stamp} | ${event}${sanitized ? ": " + sanitized : ""}`);

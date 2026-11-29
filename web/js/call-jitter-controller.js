@@ -46,6 +46,8 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
   let healthyStreak = 0;
   let drainStuckStreak = 0;
   let lastFlushAt = 0;
+  let lastFlushDelayMs = null;
+  let ineffectiveFlushes = 0;
   let pendingAudioFlush = false;
   let lastActualBufferDelayMs = null;
 
@@ -68,6 +70,18 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
   function desiredSafeDelayMs(jitterMs) {
     const j = Math.max(0, Number(jitterMs) || 0);
     return Math.min(180, Math.max(55, Math.round(j * 2.2 + 30)));
+  }
+
+  function effectiveFlushThresholdMs(jitterMs) {
+    const j = Math.max(0, Number(jitterMs) || 0);
+    return Math.max(STUCK_FLUSH_DELAY_MS, Math.round(j * 4.5 + 280));
+  }
+
+  function effectiveFlushCooldownMs() {
+    // Allow 2 honest flush attempts at 6s spacing; if NetEQ/Edge keeps delay unchanged,
+    // back off sharply (18s -> 36s -> 60s) so we stop chopping live speech.
+    if (ineffectiveFlushes <= 1) return STUCK_FLUSH_COOLDOWN_MS;
+    return Math.min(60_000, STUCK_FLUSH_COOLDOWN_MS * Math.pow(2, ineffectiveFlushes));
   }
 
   function onStatsSample({
@@ -105,21 +119,35 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
       const safeDelay = desiredSafeDelayMs(jitter);
       const excessOverSafe = actualDelay - safeDelay;
       const lossQuiet = loss <= HEALTHY_LOSS_RATE && concealed <= HEALTHY_CONCEALMENT_RATIO;
+      const flushThreshold = effectiveFlushThresholdMs(jitter);
+
+      // If a previous flush genuinely lowered delay, clear backoff immediately.
+      if (lastFlushDelayMs !== null && actualDelay < Math.min(flushThreshold, lastFlushDelayMs * 0.75)) {
+        ineffectiveFlushes = 0;
+        lastFlushDelayMs = null;
+      }
 
       if (lossQuiet && (actualDelay >= DRAIN_TRIGGER_DELAY_MS || excessOverSafe >= DRAIN_EXCESS_OVER_TARGET_MS)) {
         badStreak = 0;
         healthyStreak = 0;
         // Check if Safari/WebKit audio buffer stayed stuck despite active drain.
-        if (actualDelay >= STUCK_FLUSH_DELAY_MS && (mode === "drain" || targetMs === JITTER_BUFFER_DRAIN_MS)) {
+        if (actualDelay >= flushThreshold && (mode === "drain" || mode === "flush" || targetMs === JITTER_BUFFER_DRAIN_MS)) {
           drainStuckStreak += 1;
           const currentTime = now();
-          if (drainStuckStreak >= STUCK_FLUSH_SAMPLES && (currentTime - lastFlushAt) >= STUCK_FLUSH_COOLDOWN_MS) {
+          const cooldown = effectiveFlushCooldownMs();
+          if (drainStuckStreak >= STUCK_FLUSH_SAMPLES && (currentTime - lastFlushAt) >= cooldown) {
+            if (lastFlushDelayMs !== null && actualDelay >= lastFlushDelayMs * 0.8) {
+              ineffectiveFlushes += 1;
+            } else {
+              ineffectiveFlushes = 0;
+            }
+            lastFlushDelayMs = actualDelay;
             lastFlushAt = currentTime;
             drainStuckStreak = 0;
             pendingAudioFlush = true;
             return transitionTo(JITTER_BUFFER_DRAIN_MS, "flush");
           }
-        } else if (actualDelay >= STUCK_FLUSH_DELAY_MS) {
+        } else if (actualDelay >= flushThreshold) {
           // First sample seeing severe accumulated delay: enter drain immediately and count sample 1.
           drainStuckStreak = 1;
         } else {
@@ -133,6 +161,8 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
       if (mode === "drain" || mode === "flush" || targetMs === JITTER_BUFFER_DRAIN_MS) {
         drainStuckStreak = 0;
         if (actualDelay <= Math.max(DRAIN_CLEAR_DELAY_MS, safeDelay + 15) && !severe) {
+          ineffectiveFlushes = 0;
+          lastFlushDelayMs = null;
           return transitionTo(null, "auto");
         }
       }
@@ -237,6 +267,8 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
     healthyStreak = 0;
     drainStuckStreak = 0;
     lastFlushAt = 0;
+    lastFlushDelayMs = null;
+    ineffectiveFlushes = 0;
     pendingAudioFlush = false;
     lastActualBufferDelayMs = null;
     return transitionTo(null, "auto");
