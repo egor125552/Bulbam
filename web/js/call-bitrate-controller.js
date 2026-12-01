@@ -70,7 +70,13 @@ export function bitrateBounds(profile, { ultraSlowNetwork = false, peerCount = 1
   return { floorBitrate, maxBitrate };
 }
 
-export function initialBitrateForNetwork(profile, connection = null, { slowNetwork = false, ultraSlowNetwork = false, peerCount = 1 } = {}) {
+export function initialBitrateForNetwork(profile, connection = null, {
+  slowNetwork = false,
+  ultraSlowNetwork = false,
+  remoteSlowPeer = false,
+  remoteMaxBitrate = null,
+  peerCount = 1
+} = {}) {
   const safePeerCount = Math.max(1, Math.min(8, Math.floor(Number(peerCount) || 1)));
   const bounds = bitrateBounds(profile, { ultraSlowNetwork, peerCount: safePeerCount, slowNetwork });
   const conn = connection ?? (typeof navigator !== "undefined" ? navigator.connection : null);
@@ -79,31 +85,52 @@ export function initialBitrateForNetwork(profile, connection = null, { slowNetwo
   const downlink = finiteNumber(conn?.downlink);
   const saveData = Boolean(conn?.saveData);
 
+  const remoteHintBps = finiteNumber(remoteMaxBitrate);
+  const applyRemoteLimit = (bps) => {
+    if (!remoteSlowPeer) return bps;
+    const remoteStart = remoteHintBps !== null && remoteHintBps >= ULTRA_SLOW_FLOOR_BITRATE
+      ? Math.min(20_000, remoteHintBps)
+      : 16_000;
+    const scaled = safePeerCount > 1
+      ? Math.max(bounds.floorBitrate, remoteStart / Math.min(2, safePeerCount))
+      : remoteStart;
+    return clampBitrate(Math.min(bps, roundBitrate(scaled, bounds.floorBitrate)), bounds);
+  };
+
   if (ultraSlowNetwork) {
     const target = safePeerCount > 1
       ? Math.max(bounds.floorBitrate, roundBitrate(12_000 / Math.min(2, safePeerCount), bounds.floorBitrate))
       : (profile?.id ? 10_000 : bounds.maxBitrate * 0.3);
-    return clampBitrate(roundBitrate(target, bounds.floorBitrate), bounds);
+    return applyRemoteLimit(clampBitrate(roundBitrate(target, bounds.floorBitrate), bounds));
   }
   if (effectiveType === "slow-2g" || (downlink !== null && downlink > 0 && downlink <= 0.1)) {
     const base = profile?.id ? 12_000 : bounds.maxBitrate * 0.35;
     const scaled = safePeerCount > 1 ? Math.max(bounds.floorBitrate, base / Math.min(2, safePeerCount)) : base;
-    return clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds);
+    return applyRemoteLimit(clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds));
   }
   if (effectiveType === "2g" || (rtt !== null && rtt >= 400) || (downlink !== null && downlink > 0 && downlink <= 0.35) || saveData) {
     if (profile?.id) {
       const base = Math.min(16_000, bounds.maxBitrate * 0.5);
       const scaled = safePeerCount > 1 ? Math.max(bounds.floorBitrate, base / Math.min(2, safePeerCount)) : base;
-      return clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds);
+      return applyRemoteLimit(clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds));
     }
-    return clampBitrate(roundBitrate(bounds.maxBitrate * 0.5, bounds.floorBitrate), bounds);
+    return applyRemoteLimit(clampBitrate(roundBitrate(bounds.maxBitrate * 0.5, bounds.floorBitrate), bounds));
   }
   if (slowNetwork) {
     const base = Math.min(16_000, bounds.maxBitrate * 0.5);
     const scaled = safePeerCount > 1 ? Math.max(bounds.floorBitrate, base / Math.min(2, safePeerCount)) : base;
-    return clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds);
+    return applyRemoteLimit(clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds));
   }
-  return bounds.maxBitrate;
+  return applyRemoteLimit(bounds.maxBitrate);
+}
+
+function remotePeerBitrateCap(bounds, { remoteSlowPeer = false, remoteMaxBitrate = null } = {}) {
+  if (!remoteSlowPeer) return bounds.maxBitrate;
+  const hint = finiteNumber(remoteMaxBitrate);
+  const rawCap = hint !== null && hint >= ULTRA_SLOW_FLOOR_BITRATE
+    ? Math.max(12_000, Math.min(24_000, Math.round(hint * 1.25)))
+    : 20_000;
+  return clampBitrate(roundBitrate(rawCap, bounds.floorBitrate), bounds);
 }
 
 export function classifySenderNetwork(sample) {
@@ -222,7 +249,12 @@ export function nextAdaptiveBitrate(state, level) {
   return next;
 }
 
-export function nextSmartAdaptiveBitrate(state, classification, availableOutgoingBitrate = null, { ptimeMs = 20, peerCount = 1 } = {}) {
+export function nextSmartAdaptiveBitrate(state, classification, availableOutgoingBitrate = null, {
+  ptimeMs = 20,
+  peerCount = 1,
+  slowNetwork = false,
+  ultraSlowNetwork = false
+} = {}) {
   const next = { ...state };
   const level = classification?.level ?? "unknown";
   const safePeerCount = Math.max(1, Math.min(8, Math.floor(Number(peerCount) || 1)));
@@ -276,16 +308,20 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
     const requiredSamples = next.postRecovery ? 2 : 3;
     if (next.goodSamples >= requiredSamples) {
       next.goodSamples = 0;
-      const step = next.postRecovery && !next.hasNamedProfile
-        ? Math.max(7_000, Math.round((next.maxBitrate * 0.11) / 1_000) * 1_000)
-        : Math.max(4_000, roundStep(next.maxBitrate * 0.1));
+      const slowRamp = Boolean(slowNetwork || ultraSlowNetwork || state.remoteSlowPeer);
+      const step = slowRamp
+        ? (ultraSlowNetwork && next.currentBitrate < 16_000 ? 2_000 : 4_000)
+        : (next.postRecovery && !next.hasNamedProfile
+          ? Math.max(7_000, Math.round((next.maxBitrate * 0.11) / 1_000) * 1_000)
+          : Math.max(4_000, roundStep(next.maxBitrate * 0.1)));
       const candidate = clampBitrate(next.currentBitrate + step, next);
       // Escape the audio-only GCC BWE death spiral: when throttled to 6-24 kbps, WebRTC
       // stops probing higher bandwidth so availableOutgoingBitrate stays stuck near the
       // sending rate. On a genuinely clean link (level === "good"), allow a controlled
       // upward probe step above a cramped BWE so GCC observes headroom and ramps back up.
+      const probeIncrement = slowRamp ? 4_000 : 6_000;
       const probeCap = (bweCap !== null && next.currentBitrate <= 24_000 && bwe !== null && bwe <= next.currentBitrate * 3)
-        ? clampBitrate(Math.max(bweCap, next.currentBitrate + 6_000), next)
+        ? clampBitrate(Math.max(bweCap, next.currentBitrate + probeIncrement), next)
         : bweCap;
       next.currentBitrate = probeCap !== null ? Math.min(candidate, probeCap) : candidate;
       if (next.currentBitrate >= next.maxBitrate) next.postRecovery = false;
@@ -307,40 +343,58 @@ export async function configureAdaptiveBitrate(sender, profile, options = {}) {
   if (!sender || typeof sender.getParameters !== "function" || typeof sender.setParameters !== "function") {
     return null;
   }
+  const key = options.stateKey ?? sender;
   const enabled = typeof options.enabled === "boolean"
     ? options.enabled
     : getCallSettings().smartAutoBitrate;
   const ultraSlowNetwork = Boolean(options.ultraSlowNetwork);
   const slowNetwork = Boolean(options.slowNetwork || ultraSlowNetwork);
+  const remoteSlowPeer = Boolean(options.remoteSlowPeer);
+  const remoteMaxBitrate = finiteNumber(options.remoteMaxBitrate);
   const peerCount = Math.max(1, Math.min(8, Math.floor(Number(options.peerCount) || 1)));
-  const bounds = bitrateBounds(profile, { ultraSlowNetwork, peerCount, slowNetwork });
-  const existing = senderStates.get(sender);
+  const baseBounds = bitrateBounds(profile, {
+    ultraSlowNetwork: ultraSlowNetwork || (remoteSlowPeer && remoteMaxBitrate !== null && remoteMaxBitrate <= 12_000),
+    peerCount,
+    slowNetwork: slowNetwork || remoteSlowPeer
+  });
+  const effectiveMaxBitrate = enabled && remoteSlowPeer
+    ? remotePeerBitrateCap(baseBounds, { remoteSlowPeer, remoteMaxBitrate })
+    : baseBounds.maxBitrate;
+  const bounds = { floorBitrate: baseBounds.floorBitrate, maxBitrate: effectiveMaxBitrate };
+  const existing = senderStates.get(key) ?? (key !== sender ? senderStates.get(sender) : null);
   const networkInitial = initialBitrateForNetwork(profile, options.connection ?? null, {
     slowNetwork,
     ultraSlowNetwork,
+    remoteSlowPeer,
+    remoteMaxBitrate,
     peerCount
   });
   const initialBitrate = enabled
     ? (options.preserveCurrent && existing
-      ? clampBitrate(existing.currentBitrate, bounds)
+      ? (options.respectRemoteCap && remoteSlowPeer
+        ? clampBitrate(Math.min(existing.currentBitrate, networkInitial), bounds)
+        : clampBitrate(existing.currentBitrate, bounds))
       : networkInitial)
-    : bounds.maxBitrate;
+    : baseBounds.maxBitrate;
 
   const state = {
     ...bounds,
     profileId: profile?.id ?? "normal",
     hasNamedProfile: Boolean(profile?.id),
     enabled,
+    remoteSlowPeer,
+    remoteMaxBitrate,
+    remoteFastUnlockStreak: 0,
     currentBitrate: initialBitrate,
     appliedBitrate: existing?.appliedBitrate ?? null,
-    badSamples: 0,
-    goodSamples: 0,
-    postRecovery: false,
+    badSamples: existing?.badSamples ?? 0,
+    goodSamples: existing?.goodSamples ?? 0,
+    postRecovery: existing?.postRecovery ?? false,
     baselineRtt: existing?.baselineRtt ?? null,
     mode: enabled
-      ? (initialBitrate < bounds.maxBitrate ? "экономия" : "максимум")
+      ? (initialBitrate < baseBounds.maxBitrate ? "экономия" : "максимум")
       : "фиксированный",
-    lastReason: enabled && initialBitrate < bounds.maxBitrate ? "медленная сеть" : "",
+    lastReason: enabled && initialBitrate < baseBounds.maxBitrate ? "медленная сеть" : "",
     prevCounters: existing?.prevCounters ?? null,
     actualSentKbps: existing?.actualSentKbps ?? null,
     actualRecvKbps: existing?.actualRecvKbps ?? null,
@@ -356,7 +410,8 @@ export async function configureAdaptiveBitrate(sender, profile, options = {}) {
       : (existing?.onBitrateChange ?? null),
     applying: false
   };
-  senderStates.set(sender, state);
+  senderStates.set(key, state);
+  if (key !== sender) senderStates.set(sender, state);
   const applyResult = await applyBitrate(sender, state);
   if (typeof state.onBitrateChange === "function") {
     try {
@@ -368,7 +423,7 @@ export async function configureAdaptiveBitrate(sender, profile, options = {}) {
         maxBitrate: state.maxBitrate,
         profileId: state.profileId,
         mode: state.mode,
-        reason: state.lastReason || (options.slowNetwork ? "медленная сеть" : "старт"),
+        reason: state.lastReason || ((options.slowNetwork || remoteSlowPeer) ? "медленная сеть" : "старт"),
         effectiveLoss: null,
         rttMs: null,
         jitterMs: null,
@@ -394,16 +449,33 @@ export async function stepAdaptiveBitrate(sender, profile, options = {}) {
 
 export async function stepAdaptiveBitrateWithStats(sender, profile, reports, options = {}) {
   if (!sender || !reports || typeof reports.values !== "function") return null;
+  const key = options.stateKey ?? sender;
   const enabled = typeof options.enabled === "boolean"
     ? options.enabled
     : getCallSettings().smartAutoBitrate;
   const ultraSlowNetwork = Boolean(options.ultraSlowNetwork);
   const slowNetwork = Boolean(options.slowNetwork || ultraSlowNetwork);
   const peerCount = Math.max(1, Math.min(8, Math.floor(Number(options.peerCount) || 1)));
-  const ptimeMs = Number.isFinite(Number(options.ptimeMs)) ? Number(options.ptimeMs) : (ultraSlowNetwork ? 60 : (slowNetwork ? 40 : 20));
 
-  let state = senderStates.get(sender);
-  const bounds = bitrateBounds(profile, { ultraSlowNetwork, peerCount, slowNetwork });
+  let state = senderStates.get(key) ?? (key !== sender ? senderStates.get(sender) : null);
+  const incomingRemoteSlow = typeof options.remoteSlowPeer === "boolean"
+    ? options.remoteSlowPeer
+    : Boolean(state?.remoteSlowPeer);
+  const incomingRemoteMax = finiteNumber(options.remoteMaxBitrate) ?? state?.remoteMaxBitrate ?? null;
+  const activeRemoteSlow = Boolean(state ? (state.remoteSlowPeer && incomingRemoteSlow) : incomingRemoteSlow);
+  const ptimeMs = Number.isFinite(Number(options.ptimeMs))
+    ? Number(options.ptimeMs)
+    : ((ultraSlowNetwork || (activeRemoteSlow && incomingRemoteMax !== null && incomingRemoteMax <= 12_000)) ? 60 : ((slowNetwork || activeRemoteSlow) ? 40 : 20));
+
+  const baseBounds = bitrateBounds(profile, {
+    ultraSlowNetwork: ultraSlowNetwork || (activeRemoteSlow && incomingRemoteMax !== null && incomingRemoteMax <= 12_000),
+    peerCount,
+    slowNetwork: slowNetwork || activeRemoteSlow
+  });
+  const effectiveMaxBitrate = enabled && activeRemoteSlow
+    ? remotePeerBitrateCap(baseBounds, { remoteSlowPeer: true, remoteMaxBitrate: incomingRemoteMax })
+    : baseBounds.maxBitrate;
+  const bounds = { floorBitrate: baseBounds.floorBitrate, maxBitrate: effectiveMaxBitrate };
   const profileId = profile?.id ?? "normal";
   const hasNamedProfile = Boolean(profile?.id);
 
@@ -413,20 +485,29 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
     state.hasNamedProfile !== hasNamedProfile
   ) {
     const startBitrate = enabled
-      ? initialBitrateForNetwork(profile, options.connection ?? null, { slowNetwork, ultraSlowNetwork, peerCount })
-      : bounds.maxBitrate;
+      ? initialBitrateForNetwork(profile, options.connection ?? null, {
+        slowNetwork,
+        ultraSlowNetwork,
+        remoteSlowPeer: activeRemoteSlow,
+        remoteMaxBitrate: incomingRemoteMax,
+        peerCount
+      })
+      : baseBounds.maxBitrate;
     state = {
       ...bounds,
       profileId,
       hasNamedProfile,
       enabled,
+      remoteSlowPeer: activeRemoteSlow,
+      remoteMaxBitrate: incomingRemoteMax,
+      remoteFastUnlockStreak: 0,
       currentBitrate: startBitrate,
       appliedBitrate: state?.appliedBitrate ?? null,
       badSamples: 0,
       goodSamples: 0,
       postRecovery: false,
       baselineRtt: state?.baselineRtt ?? null,
-      mode: enabled ? (startBitrate < bounds.maxBitrate ? "экономия" : "максимум") : "фиксированный",
+      mode: enabled ? (startBitrate < baseBounds.maxBitrate ? "экономия" : "максимум") : "фиксированный",
       lastReason: "",
       prevCounters: state?.prevCounters ?? null,
       actualSentKbps: state?.actualSentKbps ?? null,
@@ -443,15 +524,18 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
         : (state?.onBitrateChange ?? null),
       applying: false
     };
-    senderStates.set(sender, state);
+    senderStates.set(key, state);
+    if (key !== sender) senderStates.set(sender, state);
   } else {
-    // Allow floorBitrate (e.g. unlocking 6 kbps on ultra-slow) and group maxBitrate
-    // to adapt seamlessly mid-call without wiping baselineRtt or byte counters.
+    // Allow floorBitrate (e.g. unlocking 6 kbps on ultra-slow), remote EDGE cap,
+    // and group maxBitrate to adapt seamlessly mid-call without wiping baselineRtt or counters.
     state.floorBitrate = bounds.floorBitrate;
     state.maxBitrate = bounds.maxBitrate;
+    if (incomingRemoteMax !== null) state.remoteMaxBitrate = incomingRemoteMax;
     if (typeof options.onBitrateChange === "function") {
       state.onBitrateChange = options.onBitrateChange;
     }
+    if (key !== sender) senderStates.set(sender, state);
   }
 
   state.enabled = enabled;
@@ -509,6 +593,26 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   const classification = classifySmartSenderNetwork(sample, state.baselineRtt);
   const rttMs = rtt !== null ? Math.round(rtt * 1000) : null;
   const bweKbps = sample.availableOutgoingBitrate !== null ? Math.round(sample.availableOutgoingBitrate / 1000) : null;
+  // If the remote peer initially signaled EDGE/slow SDP but later moved to Wi-Fi/4G
+  // mid-call, unlock full profile bitrate cleanly after 6 consecutive spotless low-RTT samples.
+  if (state.remoteSlowPeer) {
+    const cleanFastRemote = Boolean(
+      !sample.rttStale &&
+      classification.level === "good" &&
+      rttMs !== null && rttMs <= 240 &&
+      (classification.effectiveLoss === null || classification.effectiveLoss <= GOOD_LOSS)
+    );
+    if (cleanFastRemote) {
+      state.remoteFastUnlockStreak = (state.remoteFastUnlockStreak || 0) + 1;
+      if (state.remoteFastUnlockStreak >= 6) {
+        state.remoteSlowPeer = false;
+        state.remoteFastUnlockStreak = 0;
+        state.maxBitrate = baseBounds.maxBitrate;
+      }
+    } else {
+      state.remoteFastUnlockStreak = 0;
+    }
+  }
   if (typeof options.onNetworkHealth === "function") {
     const isUltraSlowSample = Boolean(
       !sample.rttStale && (
@@ -568,7 +672,9 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   }
   const next = nextSmartAdaptiveBitrate(state, classification, sample.availableOutgoingBitrate, {
     ptimeMs,
-    peerCount
+    peerCount,
+    slowNetwork,
+    ultraSlowNetwork
   });
   state.badSamples = next.badSamples;
   state.goodSamples = next.goodSamples;
@@ -611,8 +717,9 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   return state.currentBitrate;
 }
 
-export function markBitrateNetworkRecovered(sender) {
-  const state = senderStates.get(sender);
+export function markBitrateNetworkRecovered(sender, stateKey = null) {
+  const key = stateKey ?? sender;
+  const state = senderStates.get(key) ?? (key !== sender ? senderStates.get(sender) : null);
   if (!state) return;
   // After an ICE restart / network switch, start conservatively if currently
   // near maximum and reset baselineRtt for the new route.
@@ -630,8 +737,9 @@ export function markBitrateNetworkRecovered(sender) {
   }
 }
 
-export function getAdaptiveBitrateSnapshot(sender) {
-  const state = sender ? senderStates.get(sender) : null;
+export function getAdaptiveBitrateSnapshot(sender, stateKey = null) {
+  const key = stateKey ?? sender;
+  const state = key ? (senderStates.get(key) ?? (key !== sender && sender ? senderStates.get(sender) : null)) : null;
   if (!state) return null;
   return {
     enabled: state.enabled,
@@ -655,8 +763,9 @@ export function getAdaptiveBitrateSnapshot(sender) {
   };
 }
 
-export function stopAdaptiveBitrate(sender) {
+export function stopAdaptiveBitrate(sender, stateKey = null) {
   if (sender) senderStates.delete(sender);
+  if (stateKey) senderStates.delete(stateKey);
 }
 
 // Preserved pure helper for backward-compatible unit tests.

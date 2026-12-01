@@ -48,7 +48,7 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
   let badStreak = 0;
   let healthyStreak = 0;
   let drainStuckStreak = 0;
-  let lastFlushAt = 0;
+  let lastFlushAt = -Infinity;
   let lastFlushDelayMs = null;
   let ineffectiveFlushes = 0;
   let pendingAudioFlush = false;
@@ -84,12 +84,18 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
     return Math.max(floorMs, Math.round(j * 4.5 + 280));
   }
 
-  function effectiveFlushCooldownMs() {
-    // Allow 2 honest flush attempts at 6s spacing; if NetEQ/Edge keeps delay unchanged,
-    // back off sharply (24s -> 48s -> 90s) so we stop chopping live speech.
-    if (ineffectiveFlushes <= 1) return STUCK_FLUSH_COOLDOWN_MS;
+  function effectiveFlushCooldownMs({ slowNetwork = false } = {}) {
+    const baseCooldown = slowNetwork ? 15_000 : STUCK_FLUSH_COOLDOWN_MS;
+    // Allow honest flush attempts with exponential backoff if NetEQ/Edge keeps delay stuck:
+    // normal: 6s -> 6s -> 12s -> 24s -> 60s -> 90s; EDGE/slow: 15s -> 30s -> 60s -> 90s.
+    if (slowNetwork) {
+      if (ineffectiveFlushes === 0) return baseCooldown;
+      if (ineffectiveFlushes >= 3) return 90_000;
+      return Math.min(60_000, baseCooldown * Math.pow(2, ineffectiveFlushes));
+    }
+    if (ineffectiveFlushes <= 1) return baseCooldown;
     if (ineffectiveFlushes >= 4) return 90_000;
-    return Math.min(60_000, STUCK_FLUSH_COOLDOWN_MS * Math.pow(2, ineffectiveFlushes));
+    return Math.min(60_000, baseCooldown * Math.pow(2, ineffectiveFlushes));
   }
 
   function onStatsSample({
@@ -131,8 +137,8 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
       const lossQuiet = loss <= HEALTHY_LOSS_RATE && concealed <= HEALTHY_CONCEALMENT_RATIO;
       const flushThreshold = effectiveFlushThresholdMs(jitter, { slowNetwork, ptimeMs });
 
-      // If a previous flush genuinely lowered delay, clear backoff immediately.
-      if (lastFlushDelayMs !== null && actualDelay < Math.min(flushThreshold, lastFlushDelayMs * 0.75)) {
+      // Only clear backoff once delay genuinely recovers below the flush threshold.
+      if (lastFlushDelayMs !== null && actualDelay < flushThreshold * 0.7) {
         ineffectiveFlushes = 0;
         lastFlushDelayMs = null;
       }
@@ -148,12 +154,12 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
         if (actualDelay >= flushThreshold && (mode === "drain" || mode === "flush" || targetMs === JITTER_BUFFER_DRAIN_MS)) {
           drainStuckStreak += 1;
           const currentTime = now();
-          const cooldown = effectiveFlushCooldownMs();
+          const cooldown = effectiveFlushCooldownMs({ slowNetwork });
           if (drainStuckStreak >= STUCK_FLUSH_SAMPLES && (currentTime - lastFlushAt) >= cooldown) {
-            if (lastFlushDelayMs !== null && actualDelay >= lastFlushDelayMs * 0.8) {
+            // If we are still stuck above flushThreshold after a prior flush, always
+            // escalate backoff instead of resetting on partial 1892 -> 1467 ms drifts.
+            if (lastFlushDelayMs !== null) {
               ineffectiveFlushes += 1;
-            } else {
-              ineffectiveFlushes = 0;
             }
             lastFlushDelayMs = actualDelay;
             lastFlushAt = currentTime;
@@ -286,7 +292,7 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
     badStreak = 0;
     healthyStreak = 0;
     drainStuckStreak = 0;
-    lastFlushAt = 0;
+    lastFlushAt = -Infinity;
     lastFlushDelayMs = null;
     ineffectiveFlushes = 0;
     pendingAudioFlush = false;
