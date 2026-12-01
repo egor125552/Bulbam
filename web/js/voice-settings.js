@@ -7,6 +7,7 @@ const BITRATES = [24000, 32000, 48000, 64000, 96000, 192000];
 const ALLOWED_BITRATES = new Set(BITRATES);
 
 let bitrateBps = readBitrate();
+let explicitBitrateChoice = readHasExplicitBitrate();
 let shareListening = true;
 let bitrateSelect = null;
 let shareCheckbox = null;
@@ -84,6 +85,7 @@ export function setupVoiceSettings() {
 function applyBitrate(next) {
   if (!ALLOWED_BITRATES.has(next)) return;
   bitrateBps = next;
+  explicitBitrateChoice = true;
   if (bitrateSelect) bitrateSelect.value = String(next);
   localStorage.setItem(BITRATE_KEY, String(next));
   renderQuickQuality();
@@ -100,6 +102,7 @@ function renderQuickQuality() {
 }
 
 export function getVoiceBitrate() {
+  if (!explicitBitrateChoice && isSlowNetwork()) return 24000;
   return bitrateBps;
 }
 
@@ -167,6 +170,11 @@ async function setShareListening(next) {
 
 function shareKey(accountId) {
   return `${SHARE_KEY_PREFIX}${accountId}`;
+}
+
+function readHasExplicitBitrate() {
+  const stored = Number(localStorage.getItem(BITRATE_KEY));
+  return ALLOWED_BITRATES.has(stored);
 }
 
 function readBitrate() {

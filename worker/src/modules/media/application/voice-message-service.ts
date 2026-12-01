@@ -42,7 +42,8 @@ export class VoiceMessageService {
       conversationId,
       actor.userId,
       input.mimeType,
-      input.bitrateBps
+      input.bitrateBps,
+      input.chunkSizeBytes ? { chunkSizeBytes: input.chunkSizeBytes } : undefined
     );
     return uploadView(session);
   }
@@ -239,6 +240,7 @@ function uploadView(session: {
   receivedParts: number[];
   mimeType: string;
   bitrateBps: number;
+  chunkSizeBytes?: number;
   sizeBytes: number;
   chunkCount: number;
 }) {
@@ -246,7 +248,7 @@ function uploadView(session: {
     sessionId: session.sessionId,
     messageId: session.sessionId,
     transport: "websocket" as const,
-    chunkSizeBytes: VOICE_CHUNK_SIZE_BYTES,
+    chunkSizeBytes: session.chunkSizeBytes ?? VOICE_CHUNK_SIZE_BYTES,
     receivedParts: session.receivedParts,
     mimeType: session.mimeType,
     bitrateBps: session.bitrateBps,

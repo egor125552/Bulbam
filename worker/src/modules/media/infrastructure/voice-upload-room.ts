@@ -104,7 +104,7 @@ export class VoiceUploadRoom {
     safeSend(server, JSON.stringify({
       type: "voice.upload.ready",
       sessionId,
-      chunkSizeBytes: VOICE_CHUNK_SIZE_BYTES,
+      chunkSizeBytes: chunkSizeOf(meta),
       receivedParts: meta.receivedParts
     }));
 

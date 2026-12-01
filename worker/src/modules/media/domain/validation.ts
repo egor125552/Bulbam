@@ -3,6 +3,8 @@ import { badRequest } from "../../../core/errors";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CLIENT_MESSAGE_ID = /^[a-zA-Z0-9_-]{8,100}$/;
 const ALLOWED_BITRATES = new Set([24000, 32000, 48000, 64000, 96000, 192000]);
+const MIN_VOICE_CHUNK_SIZE_BYTES = 64 * 1024;
+const MAX_VOICE_CHUNK_SIZE_BYTES = 256 * 1024;
 const ALLOWED_MIME_TYPES = new Set([
   "audio/mp4",
   "audio/webm;codecs=opus",
@@ -20,7 +22,17 @@ export function validateVoiceStart(body: Record<string, unknown>) {
   if (!ALLOWED_BITRATES.has(bitrateBps)) {
     badRequest("invalid_voice_bitrate", "Некорректный битрейт голосового сообщения.");
   }
-  return { mimeType, bitrateBps };
+  let chunkSizeBytes: number | undefined;
+  if (body.chunkSizeBytes !== undefined && body.chunkSizeBytes !== null) {
+    const requested = Number(body.chunkSizeBytes);
+    if (!Number.isSafeInteger(requested) || requested < MIN_VOICE_CHUNK_SIZE_BYTES || requested > MAX_VOICE_CHUNK_SIZE_BYTES) {
+      badRequest("invalid_voice_upload", "Некорректная сессия загрузки голосового сообщения.");
+    }
+    chunkSizeBytes = requested;
+  }
+  return chunkSizeBytes !== undefined
+    ? { mimeType, bitrateBps, chunkSizeBytes }
+    : { mimeType, bitrateBps };
 }
 
 export function validateUploadSessionId(value: string): string {

@@ -280,7 +280,7 @@ async function openOrFocus(targetUrl) {
 
 // Public application shell only. Never cache authenticated /api endpoints,
 // voice messages, WebSocket traffic, or user data.
-const SHELL_CACHE = "bulbam-shell-463daf5b431c";
+const SHELL_CACHE = "bulbam-shell-507fb8a8fc4d";
 const STATIC_FILES = new Set(["/styles.css", "/canonical-ui.css", "/icon.svg"]);
 
 self.addEventListener("fetch", (event) => {
@@ -342,12 +342,17 @@ self.addEventListener("fetch", (event) => {
     })());
     return;
   }
-  // Styles are updated in the background; the current load is not blocked
-  // by a conditional 304 request on a mobile radio.
+  // Content-versioned styles (?v=<12-hex>) are immutable like hashed JS bundles:
+  // serve directly from cache so 2G/EDGE never wastes ~21 KB re-downloading them on every visit.
+  // Unversioned static files still refresh in the background without blocking startup.
   if (STATIC_FILES.has(url.pathname)) {
+    const immutableVersioned =
+      (url.pathname === "/styles.css" || url.pathname === "/canonical-ui.css") &&
+      /^[a-f0-9]{12}$/.test(url.searchParams?.get("v") || "");
     event.respondWith((async () => {
       const cache = await caches.open(SHELL_CACHE);
       const cached = await cache.match(request);
+      if (cached && immutableVersioned) return cached;
       const network = fetch(request).then((response) => {
         if (response.ok) return cache.put(request, response.clone()).then(() => response);
         return response;

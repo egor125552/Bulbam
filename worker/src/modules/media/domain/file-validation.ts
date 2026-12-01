@@ -1,9 +1,10 @@
 import { badRequest } from "../../../core/errors";
 import type { FileMediaKind } from "../../messaging/domain/models";
 
-export const FILE_CHUNK_SIZE_BYTES = 1024 * 1024; // 1 MiB chunks (fits safely inside 2 MiB DO SQLite value limit)
+export const FILE_CHUNK_SIZE_BYTES = 1024 * 1024; // 1 MiB default chunks (fits safely inside 2 MiB DO SQLite value limit)
+export const MIN_FILE_CHUNK_SIZE_BYTES = 128 * 1024; // 128 KiB minimum for resilient 2G/EDGE chunking
 export const MAX_FILE_SIZE_BYTES = 512 * 1024 * 1024; // 512 MiB per file
-export const MAX_FILE_PARTS = Math.ceil(MAX_FILE_SIZE_BYTES / FILE_CHUNK_SIZE_BYTES);
+export const MAX_FILE_PARTS = Math.ceil(MAX_FILE_SIZE_BYTES / MIN_FILE_CHUNK_SIZE_BYTES);
 const MAX_CAPTION_LENGTH = 4000;
 const CLIENT_MESSAGE_ID = /^[a-zA-Z0-9_-]{8,100}$/;
 
@@ -159,12 +160,21 @@ export function validateFileStart(body: Record<string, unknown>) {
     );
   }
   const classified = classifyFileMedia(body.mimeType, fileName);
-  const partCount = Math.ceil(sizeBytes / FILE_CHUNK_SIZE_BYTES);
+  let chunkSizeBytes = FILE_CHUNK_SIZE_BYTES;
+  if (body.chunkSizeBytes !== undefined && body.chunkSizeBytes !== null) {
+    const requested = Number(body.chunkSizeBytes);
+    if (!Number.isSafeInteger(requested) || requested < MIN_FILE_CHUNK_SIZE_BYTES || requested > FILE_CHUNK_SIZE_BYTES) {
+      badRequest("invalid_file_part", "Некорректный номер части файла.");
+    }
+    chunkSizeBytes = requested;
+  }
+  const partCount = Math.ceil(sizeBytes / chunkSizeBytes);
   return {
     fileName,
     mimeType: classified.mimeType,
     mediaKind: classified.mediaKind,
     sizeBytes,
+    chunkSizeBytes,
     partCount
   };
 }
