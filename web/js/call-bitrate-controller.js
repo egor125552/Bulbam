@@ -40,8 +40,9 @@ const GOOD_RTT_INFLATION = 0.06;
 const EXTREME_ABSOLUTE_RTT = 0.72;
 const CRITICAL_ABSOLUTE_RTT = 1.2;
 const HIGH_ABSOLUTE_RTT = 0.48;
-const SEVERE_JITTER_SEC = 0.085;
-const DEGRADED_JITTER_SEC = 0.045;
+const SEVERE_JITTER_SEC = 0.13;
+const DEGRADED_JITTER_SEC = 0.075;
+const GOOD_JITTER_SEC = 0.055;
 
 // Reserve a small headroom margin below browser BWE for RTP/UDP/DTLS/TURN overhead.
 const BWE_OVERHEAD_BPS = 6_000;
@@ -126,7 +127,10 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
     ? Math.max(remoteLoss, deltaLoss ?? 0)
     : (deltaLoss !== null ? deltaLoss : inboundLoss);
 
-  const rtt = finiteNumber(sample?.roundTripTime);
+  const rawRtt = finiteNumber(sample?.roundTripTime);
+  // Ignore stale cached STUN/RTCP RTT samples that did not receive a fresh measurement
+  // since the previous 1s tick, so one 2s spike cannot slash bitrate 4x in a row.
+  const rtt = sample?.rttStale ? null : rawRtt;
   const jitter = finiteNumber(sample?.jitter);
   const baseRtt = finiteNumber(baselineRtt);
   const rttInflation = (rtt !== null && baseRtt !== null) ? Math.max(0, rtt - baseRtt) : null;
@@ -173,10 +177,10 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
   }
 
   const lossGood = effectiveLoss === null || effectiveLoss <= GOOD_LOSS;
-  const rttGood = rttInflation !== null
-    ? rttInflation <= GOOD_RTT_INFLATION
-    : (rtt === null || rtt <= GOOD_RTT);
-  const jitterGood = jitter === null || jitter <= 0.03;
+  const rttGood = rtt !== null
+    ? (rttInflation !== null ? rttInflation <= GOOD_RTT_INFLATION : rtt <= GOOD_RTT)
+    : (rawRtt === null || (baseRtt !== null ? (rawRtt - baseRtt) <= GOOD_RTT_INFLATION : rawRtt <= GOOD_RTT));
+  const jitterGood = jitter === null || jitter <= GOOD_JITTER_SEC;
 
   if (lossGood && rttGood && jitterGood) {
     return { level: "good", reason: "канал стабилен", effectiveLoss, rttInflation, extreme: false };
@@ -276,7 +280,14 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
         ? Math.max(7_000, Math.round((next.maxBitrate * 0.11) / 1_000) * 1_000)
         : Math.max(4_000, roundStep(next.maxBitrate * 0.1));
       const candidate = clampBitrate(next.currentBitrate + step, next);
-      next.currentBitrate = bweCap !== null ? Math.min(candidate, bweCap) : candidate;
+      // Escape the audio-only GCC BWE death spiral: when throttled to 6-24 kbps, WebRTC
+      // stops probing higher bandwidth so availableOutgoingBitrate stays stuck near the
+      // sending rate. On a genuinely clean link (level === "good"), allow a controlled
+      // upward probe step above a cramped BWE so GCC observes headroom and ramps back up.
+      const probeCap = (bweCap !== null && next.currentBitrate <= 24_000 && bwe !== null && bwe <= next.currentBitrate * 3)
+        ? clampBitrate(Math.max(bweCap, next.currentBitrate + 6_000), next)
+        : bweCap;
+      next.currentBitrate = probeCap !== null ? Math.min(candidate, probeCap) : candidate;
       if (next.currentBitrate >= next.maxBitrate) next.postRecovery = false;
       next.mode = next.currentBitrate >= next.maxBitrate ? "максимум" : "восстановление";
     } else if (next.currentBitrate >= next.maxBitrate) {
@@ -500,27 +511,59 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   const bweKbps = sample.availableOutgoingBitrate !== null ? Math.round(sample.availableOutgoingBitrate / 1000) : null;
   if (typeof options.onNetworkHealth === "function") {
     const isUltraSlowSample = Boolean(
-      classification.extreme ||
-      (bweKbps !== null && bweKbps > 0 && bweKbps <= 24) ||
-      (rttMs !== null && rttMs >= 900)
+      !sample.rttStale && (
+        classification.extreme ||
+        (bweKbps !== null && bweKbps > 0 && bweKbps <= 24 && state.currentBitrate > 12_000) ||
+        (rttMs !== null && rttMs >= 900)
+      )
     );
     const isSlowSample = Boolean(
       isUltraSlowSample ||
       classification.level === "severe" ||
-      (bweKbps !== null && bweKbps > 0 && bweKbps <= 40) ||
-      (rttMs !== null && rttMs >= 450)
+      (bweKbps !== null && bweKbps > 0 && bweKbps <= 40 && state.currentBitrate > 16_000) ||
+      (!sample.rttStale && rttMs !== null && rttMs >= 450)
     );
+    const isHealthySample = Boolean(
+      classification.level === "good" &&
+      (rttMs === null || rttMs <= 260) &&
+      (classification.effectiveLoss === null || classification.effectiveLoss <= GOOD_LOSS)
+    );
+
     if (isSlowSample) {
-      try {
-        options.onNetworkHealth({
-          severity: isUltraSlowSample ? "ultra-slow" : "slow",
-          level: classification.level,
-          extreme: classification.extreme,
-          effectiveLoss: classification.effectiveLoss,
-          rttMs,
-          bweKbps
-        });
-      } catch {}
+      state.healthyHealthStreak = 0;
+      state.slowHealthStreak = (state.slowHealthStreak || 0) + 1;
+      // Require 2 consecutive bad samples (or extreme loss) so one stray Wi-Fi spike
+      // never latches the entire app into slow/ultra-slow mode for 2 minutes.
+      if (state.slowHealthStreak >= 2 || (classification.effectiveLoss !== null && classification.effectiveLoss >= EXTREME_LOSS)) {
+        try {
+          options.onNetworkHealth({
+            severity: isUltraSlowSample ? "ultra-slow" : "slow",
+            level: classification.level,
+            extreme: classification.extreme,
+            effectiveLoss: classification.effectiveLoss,
+            rttMs,
+            bweKbps
+          });
+        } catch {}
+      }
+    } else if (isHealthySample) {
+      state.slowHealthStreak = 0;
+      state.healthyHealthStreak = (state.healthyHealthStreak || 0) + 1;
+      if (state.healthyHealthStreak >= 4) {
+        try {
+          options.onNetworkHealth({
+            severity: "healthy",
+            level: classification.level,
+            extreme: false,
+            effectiveLoss: classification.effectiveLoss,
+            rttMs,
+            bweKbps
+          });
+        } catch {}
+      }
+    } else {
+      state.slowHealthStreak = 0;
+      state.healthyHealthStreak = 0;
     }
   }
   const next = nextSmartAdaptiveBitrate(state, classification, sample.availableOutgoingBitrate, {
@@ -646,6 +689,7 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
   let roundTripTime = null;
   let remoteRttMeasurements = null;
   let pairRtt = null;
+  let pairResponsesReceived = null;
   let availableOutgoingBitrate = null;
   let remoteJitter = null;
   let inboundJitter = null;
@@ -694,6 +738,8 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
       if (rtt !== null && rtt >= 0) pairRtt = rtt;
       const bwe = finiteNumber(report.availableOutgoingBitrate);
       if (bwe !== null && bwe > 0) availableOutgoingBitrate = bwe;
+      const resp = finiteNumber(report.responsesReceived);
+      if (resp !== null && resp >= 0) pairResponsesReceived = resp;
     }
   }
 
@@ -754,24 +800,46 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
     }
   }
 
-  // RTCP remote-inbound-rtp.roundTripTime only refreshes every 3-5 seconds;
-  // between RTCP reports browsers keep returning the old peak value on every 1s poll,
-  // which previously slashed bitrate 4x in a row even after STUN pairRtt dropped to 80 ms!
+  // RTCP remote-inbound-rtp.roundTripTime and STUN candidate-pair.currentRoundTripTime
+  // both refresh only every 3-5 seconds; between refreshes browsers keep returning the
+  // old peak value on every 1s poll. Track freshness of BOTH so one spike never slashes
+  // bitrate 4x in a row!
   const remoteRttStale = Boolean(
     prevCounters &&
     roundTripTime !== null &&
-    pairRtt !== null &&
     (
       (remoteRttMeasurements !== null && prevCounters.remoteRttMeasurements !== null && remoteRttMeasurements === prevCounters.remoteRttMeasurements) ||
-      (remoteRttMeasurements === null && prevCounters.remoteRtt === roundTripTime)
+      (remoteRttMeasurements === null && prevCounters.remoteRtt === roundTripTime && roundTripTime >= 0.45)
     )
   );
-  const effectiveRtt = remoteRttStale ? pairRtt : (roundTripTime ?? pairRtt);
+  const pairRttStale = Boolean(
+    prevCounters &&
+    pairRtt !== null &&
+    (
+      (pairResponsesReceived !== null && prevCounters.pairResponsesReceived !== null && pairResponsesReceived === prevCounters.pairResponsesReceived) ||
+      (pairResponsesReceived === null && prevCounters.pairRtt === pairRtt && pairRtt >= 0.45)
+    )
+  );
+  let effectiveRtt = null;
+  let rttStale = false;
+  if (roundTripTime !== null && !remoteRttStale) {
+    effectiveRtt = roundTripTime;
+  } else if (pairRtt !== null && !pairRttStale) {
+    effectiveRtt = pairRtt;
+  } else if (pairRtt !== null) {
+    effectiveRtt = pairRtt;
+    rttStale = pairRttStale;
+  } else if (roundTripTime !== null) {
+    effectiveRtt = roundTripTime;
+    rttStale = remoteRttStale;
+  }
 
   const counters = {
     remotePacketsLost,
     remoteRtt: roundTripTime,
     remoteRttMeasurements,
+    pairRtt,
+    pairResponsesReceived,
     outboundPacketsSent,
     outboundBytesSent,
     outboundTimestamp,
@@ -787,6 +855,7 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
       deltaLossRate,
       inboundLossRate,
       roundTripTime: effectiveRtt,
+      rttStale,
       jitter: remoteJitter ?? inboundJitter,
       availableOutgoingBitrate,
       actualSentKbps,
