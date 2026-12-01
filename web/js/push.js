@@ -203,6 +203,17 @@ async function syncSubscription(subscription) {
   });
 }
 
+let foregroundInFlight = false;
+let lastForegroundSentAt = 0;
+
+function shouldThrottleForegroundHeartbeat() {
+  const callActive = typeof document !== "undefined" &&
+    document.documentElement?.dataset?.bulbamCallActive === "true";
+  if (!callActive) return false;
+  const minIntervalMs = isSlowNetwork() ? 60_000 : 40_000;
+  return (Date.now() - lastForegroundSentAt) < minIntervalMs;
+}
+
 function setPushActive(active) {
   pushActive = active;
   clearInterval(foregroundTimer);
@@ -212,26 +223,37 @@ function setPushActive(active) {
   void sendForegroundState(document.visibilityState === "visible");
   if (document.visibilityState === "visible") {
     foregroundTimer = setInterval(() => {
-      if (pushActive && document.visibilityState === "visible") void sendForegroundState(true);
+      if (pushActive && document.visibilityState === "visible" && !shouldThrottleForegroundHeartbeat()) {
+        void sendForegroundState(true);
+      }
     }, 20_000);
   }
 }
 
 async function sendForegroundState(visible, keepalive = false) {
   if (!getCurrentAccount()) return;
+  if (foregroundInFlight && visible && !keepalive) return;
+  foregroundInFlight = true;
   try {
     await api("/api/v1/push/foreground", {
       method: "POST",
       keepalive,
+      retries: 0,
+      timeoutMs: 8_000,
       body: JSON.stringify({ visible })
     });
+    lastForegroundSentAt = Date.now();
     if (pushActive && visible && !foregroundTimer) {
       foregroundTimer = setInterval(() => {
-        if (pushActive && document.visibilityState === "visible") void sendForegroundState(true);
+        if (pushActive && document.visibilityState === "visible" && !shouldThrottleForegroundHeartbeat()) {
+          void sendForegroundState(true);
+        }
       }, 20_000);
     }
   } catch {
     // Presence is an optimization. A failed heartbeat must not break messaging.
+  } finally {
+    foregroundInFlight = false;
   }
 }
 

@@ -1191,7 +1191,16 @@ function upsertServerMessage(message) {
   renderMessages({ preserveVoicePlayback: true });
 }
 
-async function acknowledgeIncomingMessages(conversationId, candidates) {
+const RECEIPT_CHUNK_SIZE = 80;
+
+async function postReceiptChunks(url, ids) {
+  for (let offset = 0; offset < ids.length; offset += RECEIPT_CHUNK_SIZE) {
+    const chunk = ids.slice(offset, offset + RECEIPT_CHUNK_SIZE);
+    await api(url, { method: "POST", body: JSON.stringify({ messageIds: chunk }) });
+  }
+}
+
+async function acknowledgeIncomingMessages(conversationId, candidates, attempt = 0) {
   if (!account) return;
   const accountId = account.userId;
   const currentGeneration = generation;
@@ -1199,17 +1208,28 @@ async function acknowledgeIncomingMessages(conversationId, candidates) {
   const isOpenAndVisible = selectedChat?.conversationId === conversationId && document.visibilityState === "visible";
   const readIds = isOpenAndVisible ? [...new Set(incoming.filter((message) => !message.readAt).map((message) => message.messageId))] : [];
   const deliveredIds = [...new Set(incoming.filter((message) => !message.deliveredAt && !readIds.includes(message.messageId)).map((message) => message.messageId))];
+  if (!deliveredIds.length && !readIds.length) return;
   logTraceEvent('Сеть','подтверждения сообщений подготовлены','',{messages:incoming.length,count:readIds.length,chunks:deliveredIds.length});
   try {
     if (deliveredIds.length) {
-      await api(`/api/v1/chats/${conversationId}/receipts/delivered`, { method: "POST", body: JSON.stringify({ messageIds: deliveredIds }) });
+      await postReceiptChunks(`/api/v1/chats/${conversationId}/receipts/delivered`, deliveredIds);
     }
     if (readIds.length) {
-      await api(`/api/v1/chats/${conversationId}/receipts/read`, { method: "POST", body: JSON.stringify({ messageIds: readIds }) });
+      await postReceiptChunks(`/api/v1/chats/${conversationId}/receipts/read`, readIds);
     }
-  } catch {
+  } catch (error) {
     if (generation !== currentGeneration || account?.userId !== accountId) return;
-    setTimeout(() => { if (generation === currentGeneration && account?.userId === accountId) void acknowledgeIncomingMessages(conversationId, candidates); }, 2000);
+    const status = Number(error?.status || 0);
+    // Never spin-retry client 4xx validation errors (e.g. 400/403/404) every 2 seconds.
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) return;
+    if (attempt >= 3) return;
+    const callActive = document.documentElement?.dataset?.bulbamCallActive === "true";
+    const delayMs = callActive ? 15_000 : Math.min(20_000, 3_000 * Math.pow(2, attempt));
+    setTimeout(() => {
+      if (generation === currentGeneration && account?.userId === accountId) {
+        void acknowledgeIncomingMessages(conversationId, candidates, attempt + 1);
+      }
+    }, delayMs);
   }
 }
 
