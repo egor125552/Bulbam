@@ -119,8 +119,7 @@ export function setupPresence() {
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (!accountId)return;
-    if (isCallActive() && document.visibilityState === "visible") return;
+    if (!accountId || isCallActive())return;
     void heartbeat();
     if (document.visibilityState==="visible")void refreshPresence();
   });

@@ -32,9 +32,12 @@ const ELEVATED_CONCEALMENT_RATIO = 0.035;
 const HEALTHY_CONCEALMENT_RATIO = 0.025;
 
 // Telemetry thresholds for active delay draining & stuck-buffer flush.
-const DRAIN_TRIGGER_DELAY_MS = 175;
-const DRAIN_EXCESS_OVER_TARGET_MS = 65;
-const DRAIN_CLEAR_DELAY_MS = 110;
+// Normal TURN / mobile NetEQ playout delay sits around 150-240 ms; triggering
+// drain below 260 ms causes a 180 ms <-> 0 ms oscillation loop that chops speech.
+const DRAIN_TRIGGER_DELAY_MS = 260;
+const DRAIN_EXCESS_OVER_TARGET_MS = 140;
+const DRAIN_CLEAR_DELAY_MS = 120;
+const POST_DRAIN_COOLDOWN_MS = 4_000;
 const STUCK_FLUSH_DELAY_MS = 420;
 const STUCK_FLUSH_SAMPLES = 2;
 const STUCK_FLUSH_COOLDOWN_MS = 6_000;
@@ -50,6 +53,7 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
   let ineffectiveFlushes = 0;
   let pendingAudioFlush = false;
   let lastActualBufferDelayMs = null;
+  let lastDrainExitedAt = 0;
 
   function transitionTo(nextTargetMs, nextMode = null) {
     const normalized = nextTargetMs === null ? null : Math.max(0, Math.round(nextTargetMs));
@@ -133,7 +137,11 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
         lastFlushDelayMs = null;
       }
 
-      if (lossQuiet && (actualDelay >= DRAIN_TRIGGER_DELAY_MS || excessOverSafe >= DRAIN_EXCESS_OVER_TARGET_MS)) {
+      const drainTriggerMs = Math.max(
+        DRAIN_TRIGGER_DELAY_MS,
+        ptimeMs >= 60 ? 360 : (slowNetwork || ptimeMs >= 40 ? 300 : DRAIN_TRIGGER_DELAY_MS)
+      );
+      if (lossQuiet && (actualDelay >= drainTriggerMs || excessOverSafe >= DRAIN_EXCESS_OVER_TARGET_MS)) {
         badStreak = 0;
         healthyStreak = 0;
         // Check if Safari/WebKit audio buffer stayed stuck despite active drain.
@@ -169,6 +177,7 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
         if (actualDelay <= Math.max(DRAIN_CLEAR_DELAY_MS, safeDelay + 15) && !severe) {
           ineffectiveFlushes = 0;
           lastFlushDelayMs = null;
+          lastDrainExitedAt = now();
           return transitionTo(null, "auto");
         }
       }
@@ -182,6 +191,11 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
         return transitionTo(boundedSevere, "protect");
       }
       if (degraded) {
+        // Right after exiting drain, ignore transient mild jitter/concealment ripples
+        // so NetEQ doesn't bounce straight back into 120-180 ms -> 0 ms oscillation.
+        if (lastDrainExitedAt > 0 && (now() - lastDrainExitedAt) < POST_DRAIN_COOLDOWN_MS && loss < ELEVATED_LOSS_RATE) {
+          return { targetMs, changed: false };
+        }
         healthyStreak = 0;
         drainStuckStreak = 0;
         badStreak += 1;
@@ -277,6 +291,7 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
     ineffectiveFlushes = 0;
     pendingAudioFlush = false;
     lastActualBufferDelayMs = null;
+    lastDrainExitedAt = 0;
     return transitionTo(null, "auto");
   }
 

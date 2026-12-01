@@ -12,7 +12,7 @@ import { matchesCallResponse, createRequestEpoch } from "./call-request-guards.j
 import { explainMicrophoneError } from "./microphone-permissions.js";
 import { classifyIceCandidate } from "./call-recovery-utils.js";
 import { describeCallDiagnostics, selectedCallRoute, formatCallDuration, turnAvailable, isTemporaryTurnOnly, setTemporaryTurnOnly, callIcePolicy } from "./call-monitor.js";
-import { api, isSlowNetwork, isUltraSlowNetwork, reportSlowNetworkSignal } from "./api.js";
+import { api, isSlowNetwork, isUltraSlowNetwork, reportSlowNetworkSignal, clearObservedWebRtcSlowNetwork } from "./api.js";
 import { getCallSettings } from "./call-settings.js";
 import {
   applySelectedAudioProfileToTrack,
@@ -268,8 +268,12 @@ function iceCandidatePriority(item) {
 function handleWebRtcNetworkHealth(health) {
   if (!health?.severity) return;
   const wasSlow = isSlowNetwork();
-  reportSlowNetworkSignal({ severity: health.severity });
-  if (!wasSlow && isSlowNetwork()) {
+  if (health.severity === "healthy") {
+    clearObservedWebRtcSlowNetwork();
+  } else {
+    reportSlowNetworkSignal({ severity: health.severity });
+  }
+  if (wasSlow !== isSlowNetwork()) {
     syncCallPollingCadence();
   }
 }
@@ -2674,13 +2678,17 @@ async function recoverCallConnection({ hard, reason, force = false }) {
   clearTimeout(disconnectRecoveryTimer);
   disconnectRecoveryTimer = null;
   networkRecoveryActive = true;
-  recoveryAttempt = hard ? Math.max(2, recoveryAttempt + 1) : Math.max(recoveryAttempt, 1);
+  // Always increment recoveryAttempt and escalate to full PeerConnection rebuild on attempt >= 2,
+  // preventing infinite "попытка 1, обновление ice" loops when a dead ICE/TURN transport refuses soft restart.
+  const nextAttempt = recoveryAttempt + 1;
+  const effectiveHard = Boolean(hard) || nextAttempt >= 2;
+  recoveryAttempt = effectiveHard ? Math.max(2, nextAttempt) : nextAttempt;
   if (!callTelemetrySummary) callTelemetrySummary = createFreshCallTelemetry();
   callTelemetrySummary.recoveries += 1;
-  logCallEvent("восстановление", `попытка ${recoveryAttempt}, ${hard ? "пересоздание" : "обновление ice"}`);
+  logCallEvent("восстановление", `попытка ${recoveryAttempt}, ${effectiveHard ? "пересоздание" : "обновление ice"}`);
   callProfiler.mark("ice_restart_triggered", activeProfileSessionId, { meta: String(reason || "recovery") });
-  raiseJitterBufferForNetworkStress(peerConnection, hard ? "severe" : "degraded");
-  setCallStatus(hard
+  raiseJitterBufferForNetworkStress(peerConnection, effectiveHard ? "severe" : "degraded");
+  setCallStatus(effectiveHard
     ? "Первый маршрут не восстановился. Перестраиваю соединение и обновляю STUN/TURN…"
     : "Сеть прервалась. Восстанавливаю звонок автоматически…");
 
@@ -2692,13 +2700,13 @@ async function recoverCallConnection({ hard, reason, force = false }) {
       const shouldRefreshIce = !hasFreshTurnCache() ||
         force ||
         reason === "missing-turn-relay" ||
-        (!slow && (hard || reason === "initial-connection-timeout" || reason === "ice-failed" || reason === "connection-failed")) ||
-        (slow && hard && recoveryAttempt >= 3);
-      await restartOffer({ rebuild: hard, refreshIce: shouldRefreshIce, automatic: true, reason, force });
+        (!slow && (effectiveHard || reason === "initial-connection-timeout" || reason === "ice-failed" || reason === "connection-failed")) ||
+        (slow && effectiveHard && recoveryAttempt >= 3);
+      await restartOffer({ rebuild: effectiveHard, refreshIce: shouldRefreshIce, automatic: true, reason, force });
     } else {
       await sendSignal("resume", {
         reason,
-        mode: hard ? "rebuild" : "ice-restart"
+        mode: effectiveHard ? "rebuild" : "ice-restart"
       });
     }
   } catch {
@@ -2906,15 +2914,21 @@ async function sampleInboundAudioQuality(pc) {
         const packetDelta = receivedDelta + lostDelta;
         const lossRate = packetDelta > 0 ? lostDelta / packetDelta : 0;
         currentLossPct = Math.round(lossRate * 100);
-        if (receivedDelta > 0 || transportAlive) {
+        const postReconnectSilent = Boolean(
+          lastConnectedAt > 0 &&
+          lastInboundPacketAt < lastConnectedAt &&
+          (Date.now() - lastConnectedAt) >= 10_000
+        );
+        if (receivedDelta > 0 || (transportAlive && !postReconnectSilent)) {
           if (receivedDelta > 0) lastInboundPacketAt = Date.now();
           silentMediaStallTicks = 0;
-        } else if (lastInboundPacketAt > 0 && !restartInFlight && !recoveryPending) {
-          // Only trigger media-stall recovery when BOTH inbound audio packets AND
-          // ICE/STUN transport responses/bytes stop arriving (true NAT/UDP blackhole,
-          // NOT a remote peer whose iOS mic paused in background while transport is live).
+        } else if ((lastInboundPacketAt > 0 || postReconnectSilent) && !restartInFlight && !recoveryPending) {
+          // Trigger recovery when BOTH inbound RTP and STUN transport go silent (UDP blackhole),
+          // OR when ZERO inbound audio packets arrive for >=10s after a reconnect (dead post-recovery
+          // media pipeline where STUN keepalives still pass). Active connections where a remote iOS
+          // mic simply paused in background (lastInboundPacketAt >= lastConnectedAt) stay untouched.
           silentMediaStallTicks += 1;
-          const stallThreshold = isSlowNetwork() ? 12 : 8;
+          const stallThreshold = postReconnectSilent ? 3 : (isSlowNetwork() ? 12 : 8);
           const nowMs = Date.now();
           if (
             silentMediaStallTicks >= stallThreshold &&
@@ -2924,7 +2938,7 @@ async function sampleInboundAudioQuality(pc) {
             silentMediaStallTicks = 0;
             lastMediaStallRecoveryAt = nowMs;
             logCallEvent("восстановление", "маршрут изменился");
-            void recoverCallConnection({ hard: false, reason: "media-stall", force: true });
+            void recoverCallConnection({ hard: postReconnectSilent, reason: "media-stall", force: true });
           }
         }
 
@@ -2979,7 +2993,8 @@ async function sampleInboundAudioQuality(pc) {
 
     if (peerConnection === pc && currentCall) {
       const bitrateSnapshot = getAdaptiveBitrateSnapshot(audioSender);
-      const bufferDelay = actualBufferDelayMs ?? jitterController.lastActualBufferDelayMs;
+      const inboundQuiet = Boolean(lastInboundPacketAt > 0 && (Date.now() - lastInboundPacketAt) >= 3_000);
+      const bufferDelay = actualBufferDelayMs ?? (inboundQuiet ? null : jitterController.lastActualBufferDelayMs);
       elements.callDiagnosticsText.textContent = describeCallDiagnostics(pc, stats, {
         bitrateSnapshot,
         bufferDelayMs: bufferDelay,
@@ -3041,6 +3056,11 @@ async function sampleInboundAudioQuality(pc) {
 
 function flushRemoteAudioElementBuffer(pc, observedDelayMs = null) {
   if (peerConnection !== pc || !currentCall || remoteAudioStopping) return;
+  // Never detach/rebind audio.srcObject while ICE or connection recovery is active:
+  // interrupting WebKit/Chromium media pipelines mid-handover can lock inbound audio at 0 kbps.
+  if (networkRecoveryActive || restartInFlight || pc.connectionState !== "connected" || (pc.iceConnectionState !== "connected" && pc.iceConnectionState !== "completed")) {
+    return;
+  }
   const audioEl = elements.callRemoteAudio;
   if (!audioEl || remotePlaybackBlocked) return;
   const receiver = pc.getReceivers?.().find((candidate) => candidate.track?.kind === "audio" && candidate.track.readyState === "live");
@@ -3262,17 +3282,21 @@ async function processSignal(signal) {
         const hard = signal.payload?.mode === "rebuild";
         const reason = typeof signal.payload?.reason === "string" ? signal.payload.reason : "peer-reconnect";
         const isManualClientReconnect = reason === "client-reconnect";
+        const isPeerMediaStall = reason === "media-stall" || reason === "inbound-audio-stall";
         const createdAt = Number(signal.createdAt) || 0;
         const healthyAudio = isAudioFlowingRecently();
-        const isStaleDuringHealthyCall = isPeerConnected() && !isManualClientReconnect && (
+        // Never reject a callee's one-way media-stall resume just because the offerer
+        // still hears the callee: the callee's own inbound track may be frozen at 0 kbps.
+        const isStaleDuringHealthyCall = isPeerConnected() && !isManualClientReconnect && !isPeerMediaStall && (
           healthyAudio || !(hard && createdAt > lastConnectedAt + 5_000)
         );
         if (isStaleDuringHealthyCall) {
           logCallEvent("восстановление пропущено", healthyAudio ? "аудиопоток активен" : "соединение уже активно");
         } else {
           await recoverCallConnection({
-            hard: isSlowNetwork() && !isManualClientReconnect ? false : hard,
-            reason
+            hard: isSlowNetwork() && !isManualClientReconnect && !hard ? false : hard,
+            reason,
+            force: isManualClientReconnect || isPeerMediaStall
           });
         }
       }
@@ -3296,7 +3320,8 @@ async function processSignal(signal) {
         processedSignalSequences.add(signal.sequence);
         return true;
       }
-      if (recoveryMode === "rebuild") {
+      const peerTransportFailed = pc.iceConnectionState === "failed" || pc.connectionState === "failed";
+      if (recoveryMode === "rebuild" || peerTransportFailed) {
         const pendingCandidates = remoteCandidates;
         cleanupPeerConnection();
         remoteCandidates = pendingCandidates;
@@ -3377,7 +3402,15 @@ async function processSignal(signal) {
         remoteCandidates.push(signal.payload);
         if (remoteCandidates.length > 128) remoteCandidates.splice(0, remoteCandidates.length - 128);
       } else {
-        await pc.addIceCandidate(signal.payload);
+        // Never allow one stale/mismatched ICE candidate (OperationError) to abort
+        // processSignal and stall the signaling cursor ahead of an incoming SDP answer.
+        try {
+          await pc.addIceCandidate(signal.payload);
+        } catch (error) {
+          if (peerConnection === pc) {
+            logCallEvent("ICE ошибка", String(error?.name || "candidate"));
+          }
+        }
       }
     }
     processedSignalSequences.add(signal.sequence);

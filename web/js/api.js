@@ -23,6 +23,11 @@ export function reportSlowNetworkSignal({ severity = "slow", ttlMs = 120_000 } =
   }
 }
 
+export function clearObservedWebRtcSlowNetwork() {
+  observedWebRtcSlowUntil = 0;
+  observedWebRtcUltraSlowUntil = 0;
+}
+
 export function clearObservedSlowNetwork() {
   observedSlowNetworkUntil = 0;
   observedWebRtcSlowUntil = 0;
