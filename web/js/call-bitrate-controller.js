@@ -16,6 +16,7 @@
 import { getCallSettings } from "./call-settings.js";
 
 const DEFAULT_FLOOR_BITRATE = 8_000;
+const ULTRA_SLOW_FLOOR_BITRATE = 6_000;
 const PROFILE_FLOOR_BITRATE = Object.freeze({
   normal: 8_000,
   clean: 8_000,
@@ -48,34 +49,58 @@ const BWE_UTILIZATION = 0.78;
 
 const senderStates = new WeakMap();
 
-export function bitrateBounds(profile) {
-  const maxBitrate = Math.max(DEFAULT_FLOOR_BITRATE, roundBitrate(profile?.maxBitrate ?? 64_000));
+export function bitrateBounds(profile, { ultraSlowNetwork = false, peerCount = 1, slowNetwork = false } = {}) {
+  const safePeerCount = Math.max(1, Math.min(8, Math.floor(Number(peerCount) || 1)));
+  const rawMax = Math.max(DEFAULT_FLOOR_BITRATE, roundBitrate(profile?.maxBitrate ?? 64_000));
   const profileFloor = profile?.id && PROFILE_FLOOR_BITRATE[profile.id];
-  const floorBitrate = profileFloor
-    ? Math.min(maxBitrate, roundBitrate(profileFloor))
-    : Math.min(maxBitrate, Math.max(16_000, roundBitrate(maxBitrate * 0.25)));
+  const baseFloor = ultraSlowNetwork && profile?.id
+    ? ULTRA_SLOW_FLOOR_BITRATE
+    : (profileFloor
+      ? roundBitrate(profileFloor)
+      : Math.max(16_000, roundBitrate(rawMax * 0.25)));
+  const floorBitrate = Math.min(rawMax, baseFloor);
+  let maxBitrate = rawMax;
+  if (safePeerCount > 1) {
+    // Group mesh calls send one Opus stream per peer; divide uplink budget cleanly
+    // so 3-4 participants never saturate a narrow mobile link.
+    const divisor = (slowNetwork || ultraSlowNetwork) ? safePeerCount : Math.sqrt(safePeerCount);
+    maxBitrate = Math.max(floorBitrate, roundBitrate(rawMax / divisor, floorBitrate));
+  }
   return { floorBitrate, maxBitrate };
 }
 
-export function initialBitrateForNetwork(profile, connection = null, { slowNetwork = false } = {}) {
-  const bounds = bitrateBounds(profile);
+export function initialBitrateForNetwork(profile, connection = null, { slowNetwork = false, ultraSlowNetwork = false, peerCount = 1 } = {}) {
+  const safePeerCount = Math.max(1, Math.min(8, Math.floor(Number(peerCount) || 1)));
+  const bounds = bitrateBounds(profile, { ultraSlowNetwork, peerCount: safePeerCount, slowNetwork });
   const conn = connection ?? (typeof navigator !== "undefined" ? navigator.connection : null);
   const effectiveType = String(conn?.effectiveType || "").toLowerCase();
   const rtt = finiteNumber(conn?.rtt);
   const downlink = finiteNumber(conn?.downlink);
   const saveData = Boolean(conn?.saveData);
 
+  if (ultraSlowNetwork) {
+    const target = safePeerCount > 1
+      ? Math.max(bounds.floorBitrate, roundBitrate(12_000 / Math.min(2, safePeerCount), bounds.floorBitrate))
+      : (profile?.id ? 10_000 : bounds.maxBitrate * 0.3);
+    return clampBitrate(roundBitrate(target, bounds.floorBitrate), bounds);
+  }
   if (effectiveType === "slow-2g" || (downlink !== null && downlink > 0 && downlink <= 0.1)) {
-    return clampBitrate(roundBitrate(profile?.id ? 12_000 : bounds.maxBitrate * 0.35), bounds);
+    const base = profile?.id ? 12_000 : bounds.maxBitrate * 0.35;
+    const scaled = safePeerCount > 1 ? Math.max(bounds.floorBitrate, base / Math.min(2, safePeerCount)) : base;
+    return clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds);
   }
   if (effectiveType === "2g" || (rtt !== null && rtt >= 400) || (downlink !== null && downlink > 0 && downlink <= 0.35) || saveData) {
     if (profile?.id) {
-      return clampBitrate(roundBitrate(Math.min(16_000, bounds.maxBitrate * 0.5)), bounds);
+      const base = Math.min(16_000, bounds.maxBitrate * 0.5);
+      const scaled = safePeerCount > 1 ? Math.max(bounds.floorBitrate, base / Math.min(2, safePeerCount)) : base;
+      return clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds);
     }
-    return clampBitrate(roundBitrate(bounds.maxBitrate * 0.5), bounds);
+    return clampBitrate(roundBitrate(bounds.maxBitrate * 0.5, bounds.floorBitrate), bounds);
   }
   if (slowNetwork) {
-    return clampBitrate(roundBitrate(Math.min(16_000, bounds.maxBitrate * 0.5)), bounds);
+    const base = Math.min(16_000, bounds.maxBitrate * 0.5);
+    const scaled = safePeerCount > 1 ? Math.max(bounds.floorBitrate, base / Math.min(2, safePeerCount)) : base;
+    return clampBitrate(roundBitrate(scaled, bounds.floorBitrate), bounds);
   }
   return bounds.maxBitrate;
 }
@@ -193,12 +218,16 @@ export function nextAdaptiveBitrate(state, level) {
   return next;
 }
 
-export function nextSmartAdaptiveBitrate(state, classification, availableOutgoingBitrate = null) {
+export function nextSmartAdaptiveBitrate(state, classification, availableOutgoingBitrate = null, { ptimeMs = 20, peerCount = 1 } = {}) {
   const next = { ...state };
   const level = classification?.level ?? "unknown";
-  const bwe = finiteNumber(availableOutgoingBitrate);
+  const safePeerCount = Math.max(1, Math.min(8, Math.floor(Number(peerCount) || 1)));
+  const bweRaw = finiteNumber(availableOutgoingBitrate);
+  const bwe = bweRaw !== null && bweRaw > 0 ? bweRaw / safePeerCount : null;
+  const overheadBps = ptimeMs >= 60 ? 3_000 : (ptimeMs >= 40 ? 4_000 : BWE_OVERHEAD_BPS);
+  const utilization = ptimeMs >= 60 ? 0.82 : (ptimeMs >= 40 ? 0.80 : BWE_UTILIZATION);
   const bweCap = bwe !== null && bwe > 0
-    ? clampBitrate(roundBitrate(Math.max(next.floorBitrate, bwe * BWE_UTILIZATION - BWE_OVERHEAD_BPS)), next)
+    ? clampBitrate(roundBitrate(Math.max(next.floorBitrate, bwe * utilization - overheadBps), next.floorBitrate), next)
     : null;
 
   if (level === "severe") {
@@ -206,11 +235,11 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
     next.goodSamples = 0;
     next.postRecovery = false;
     // Drop fast (0.45x on extreme Edge loss/RTT, 0.55x on severe for named profiles,
-    // 0.6x for generic unnamed profiles) so congestion clears in 1–3 seconds down to 8 kbps.
+    // 0.6x for generic unnamed profiles) so congestion clears in 1–3 seconds down to 6–8 kbps.
     const factor = classification?.extreme
       ? 0.45
       : (next.hasNamedProfile ? 0.55 : 0.6);
-    const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor), next);
+    const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor, next.floorBitrate), next);
     next.currentBitrate = bweCap !== null ? Math.min(reduced, bweCap) : reduced;
     next.mode = "снижение";
     return next;
@@ -221,7 +250,7 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
     next.postRecovery = false;
     next.badSamples += 1;
     const factor = next.badSamples >= 2 ? 0.72 : 0.8;
-    const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor), next);
+    const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor, next.floorBitrate), next);
     next.currentBitrate = bweCap !== null ? Math.min(reduced, bweCap) : reduced;
     next.mode = "снижение";
     return next;
@@ -251,12 +280,14 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
       if (next.currentBitrate >= next.maxBitrate) next.postRecovery = false;
       next.mode = next.currentBitrate >= next.maxBitrate ? "максимум" : "восстановление";
     } else if (next.currentBitrate >= next.maxBitrate) {
+      next.currentBitrate = clampBitrate(next.currentBitrate, next);
       next.mode = "максимум";
     }
     return next;
   }
 
   next.goodSamples = 0;
+  next.currentBitrate = clampBitrate(next.currentBitrate, next);
   next.mode = next.currentBitrate >= next.maxBitrate ? "максимум" : "удержание";
   return next;
 }
@@ -268,10 +299,15 @@ export async function configureAdaptiveBitrate(sender, profile, options = {}) {
   const enabled = typeof options.enabled === "boolean"
     ? options.enabled
     : getCallSettings().smartAutoBitrate;
-  const bounds = bitrateBounds(profile);
+  const ultraSlowNetwork = Boolean(options.ultraSlowNetwork);
+  const slowNetwork = Boolean(options.slowNetwork || ultraSlowNetwork);
+  const peerCount = Math.max(1, Math.min(8, Math.floor(Number(options.peerCount) || 1)));
+  const bounds = bitrateBounds(profile, { ultraSlowNetwork, peerCount, slowNetwork });
   const existing = senderStates.get(sender);
   const networkInitial = initialBitrateForNetwork(profile, options.connection ?? null, {
-    slowNetwork: Boolean(options.slowNetwork)
+    slowNetwork,
+    ultraSlowNetwork,
+    peerCount
   });
   const initialBitrate = enabled
     ? (options.preserveCurrent && existing
@@ -350,21 +386,23 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   const enabled = typeof options.enabled === "boolean"
     ? options.enabled
     : getCallSettings().smartAutoBitrate;
+  const ultraSlowNetwork = Boolean(options.ultraSlowNetwork);
+  const slowNetwork = Boolean(options.slowNetwork || ultraSlowNetwork);
+  const peerCount = Math.max(1, Math.min(8, Math.floor(Number(options.peerCount) || 1)));
+  const ptimeMs = Number.isFinite(Number(options.ptimeMs)) ? Number(options.ptimeMs) : (ultraSlowNetwork ? 60 : (slowNetwork ? 40 : 20));
 
   let state = senderStates.get(sender);
-  const bounds = bitrateBounds(profile);
+  const bounds = bitrateBounds(profile, { ultraSlowNetwork, peerCount, slowNetwork });
   const profileId = profile?.id ?? "normal";
   const hasNamedProfile = Boolean(profile?.id);
 
   if (
     !state ||
-    state.maxBitrate !== bounds.maxBitrate ||
-    state.floorBitrate !== bounds.floorBitrate ||
     state.profileId !== profileId ||
     state.hasNamedProfile !== hasNamedProfile
   ) {
     const startBitrate = enabled
-      ? initialBitrateForNetwork(profile, options.connection ?? null, { slowNetwork: Boolean(options.slowNetwork) })
+      ? initialBitrateForNetwork(profile, options.connection ?? null, { slowNetwork, ultraSlowNetwork, peerCount })
       : bounds.maxBitrate;
     state = {
       ...bounds,
@@ -395,8 +433,14 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
       applying: false
     };
     senderStates.set(sender, state);
-  } else if (typeof options.onBitrateChange === "function") {
-    state.onBitrateChange = options.onBitrateChange;
+  } else {
+    // Allow floorBitrate (e.g. unlocking 6 kbps on ultra-slow) and group maxBitrate
+    // to adapt seamlessly mid-call without wiping baselineRtt or byte counters.
+    state.floorBitrate = bounds.floorBitrate;
+    state.maxBitrate = bounds.maxBitrate;
+    if (typeof options.onBitrateChange === "function") {
+      state.onBitrateChange = options.onBitrateChange;
+    }
   }
 
   state.enabled = enabled;
@@ -452,7 +496,37 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   }
 
   const classification = classifySmartSenderNetwork(sample, state.baselineRtt);
-  const next = nextSmartAdaptiveBitrate(state, classification, sample.availableOutgoingBitrate);
+  const rttMs = rtt !== null ? Math.round(rtt * 1000) : null;
+  const bweKbps = sample.availableOutgoingBitrate !== null ? Math.round(sample.availableOutgoingBitrate / 1000) : null;
+  if (typeof options.onNetworkHealth === "function") {
+    const isUltraSlowSample = Boolean(
+      classification.extreme ||
+      (bweKbps !== null && bweKbps > 0 && bweKbps <= 24) ||
+      (rttMs !== null && rttMs >= 900)
+    );
+    const isSlowSample = Boolean(
+      isUltraSlowSample ||
+      classification.level === "severe" ||
+      (bweKbps !== null && bweKbps > 0 && bweKbps <= 40) ||
+      (rttMs !== null && rttMs >= 450)
+    );
+    if (isSlowSample) {
+      try {
+        options.onNetworkHealth({
+          severity: isUltraSlowSample ? "ultra-slow" : "slow",
+          level: classification.level,
+          extreme: classification.extreme,
+          effectiveLoss: classification.effectiveLoss,
+          rttMs,
+          bweKbps
+        });
+      } catch {}
+    }
+  }
+  const next = nextSmartAdaptiveBitrate(state, classification, sample.availableOutgoingBitrate, {
+    ptimeMs,
+    peerCount
+  });
   state.badSamples = next.badSamples;
   state.goodSamples = next.goodSamples;
   state.postRecovery = next.postRecovery;
@@ -734,8 +808,8 @@ function roundStep(value) {
   return Math.max(STEP_BITRATE, Math.round(Number(value) / STEP_BITRATE) * STEP_BITRATE);
 }
 
-function roundBitrate(value) {
-  return Math.max(DEFAULT_FLOOR_BITRATE, Math.round(Number(value) / STEP_BITRATE) * STEP_BITRATE);
+function roundBitrate(value, floor = DEFAULT_FLOOR_BITRATE) {
+  return Math.max(floor, Math.round(Number(value) / STEP_BITRATE) * STEP_BITRATE);
 }
 
 function finiteNumber(value) {

@@ -1,6 +1,9 @@
 // One browser tab, one authenticated realtime connection, many independent listeners.
+import { isSlowNetwork } from "./api.js";
+
 const HEARTBEAT_MS = 25_000;
 const PONG_TIMEOUT_MS = 8_000;
+const SLOW_PONG_TIMEOUT_MS = 20_000;
 
 let socket=null,accountId=null,retryTimer=null,heartbeatTimer=null,pongTimer=null,delay=1000,lifecycleBound=false;
 const listeners=new Set();
@@ -52,12 +55,13 @@ function sendPing(active){
     return;
   }
   if(!pongTimer){
+    const timeoutMs = isSlowNetwork() ? SLOW_PONG_TIMEOUT_MS : PONG_TIMEOUT_MS;
     pongTimer=setTimeout(()=>{
       pongTimer=null;
       if(socket===active){
         try{active.close();}catch{}
       }
-    },PONG_TIMEOUT_MS);
+    },timeoutMs);
   }
 }
 
