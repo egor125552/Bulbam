@@ -18,9 +18,12 @@ import {
   stepAdaptiveBitrateWithStats
 } from "../web/js/call-bitrate-controller.js";
 import { createIceCandidateBatcher } from "../web/js/call-signal-batcher.js";
+import { createJitterBufferController } from "../web/js/call-jitter-controller.js";
 import { subscribeRealtime } from "../web/js/shared-realtime.js";
 import { makeIceServers } from "../worker/src/modules/calls/infrastructure/webrtc-config.ts";
 import { clearDiagnostics } from "../web/js/diagnostics-log.js";
+import fs from "node:fs";
+import path from "node:path";
 
 const SAMPLE_OPUS_SDP = [
   "v=0",
@@ -166,6 +169,90 @@ describe("Safari/iOS WebRTC slow-network feedback & 6 kbps survival floor", () =
     }
     expect(current).toBe(6_000);
     expect(sender.currentApplied()).toBe(6_000);
+  });
+
+  test("ignores stale cached RTCP roundTripTime when live STUN candidate-pair RTT already recovered", async () => {
+    const sender = makeFakeSender();
+    await configureAdaptiveBitrate(sender, AUDIO_PROFILES.normal, { enabled: true });
+
+    // Baseline healthy TURN sample at 84 ms
+    await stepAdaptiveBitrateWithStats(sender, AUDIO_PROFILES.normal, new Map([
+      ["rem", { type: "remote-inbound-rtp", kind: "audio", fractionLost: 0, roundTripTime: 0.084, roundTripTimeMeasurements: 9 }],
+      ["pair", { type: "candidate-pair", selected: true, currentRoundTripTime: 0.084 }]
+    ]), { enabled: true });
+
+    // Sample 2: genuine RTT spike (both RTCP and STUN show 423 ms -> +339 ms inflation -> severe -> 64 -> 36)
+    const first = await stepAdaptiveBitrateWithStats(sender, AUDIO_PROFILES.normal, new Map([
+      ["rem", { type: "remote-inbound-rtp", kind: "audio", fractionLost: 0, roundTripTime: 0.423, roundTripTimeMeasurements: 10 }],
+      ["pair", { type: "candidate-pair", selected: true, currentRoundTripTime: 0.423 }]
+    ]), { enabled: true });
+    expect(first).toBe(36_000);
+
+    // Samples 3..5: RTCP still returns cached 0.423 (measurements stayed at 10!),
+    // while live STUN candidate-pair RTT already dropped to 84 ms -> must NOT keep slashing 36 -> 20 -> 12 -> 8!
+    let latest = first;
+    for (let i = 0; i < 3; i += 1) {
+      latest = await stepAdaptiveBitrateWithStats(sender, AUDIO_PROFILES.normal, new Map([
+        ["rem", { type: "remote-inbound-rtp", kind: "audio", fractionLost: 0, roundTripTime: 0.423, roundTripTimeMeasurements: 10 }],
+        ["pair", { type: "candidate-pair", selected: true, currentRoundTripTime: 0.084 }]
+      ]), { enabled: true });
+    }
+    expect(latest).toBeGreaterThanOrEqual(36_000);
+  });
+
+  test("slow-network jitter flush threshold avoids chopping 620 ms playout buffer under 60 ms Opus frames", () => {
+    let clock = 10_000;
+    const ctrl = createJitterBufferController({ now: () => clock });
+
+    // At ptime=60 ms on slow network, threshold is 720 ms -> 620 ms must drain gently without audio element chop!
+    for (let i = 0; i < 3; i += 1) {
+      ctrl.onStatsSample({
+        packetDelta: 16,
+        lossRate: 0,
+        jitterMs: 20,
+        actualBufferDelayMs: 620,
+        concealedRatio: 0,
+        autoDelayDrain: true,
+        slowNetwork: true,
+        ptimeMs: 60
+      });
+      expect(ctrl.consumeFlushRequest()).toBe(false);
+      clock += 1_000;
+    }
+
+    // Genuine > 720 ms stuck buffer still triggers controlled flush
+    ctrl.onStatsSample({
+      packetDelta: 16,
+      lossRate: 0,
+      jitterMs: 20,
+      actualBufferDelayMs: 900,
+      concealedRatio: 0,
+      autoDelayDrain: true,
+      slowNetwork: true,
+      ptimeMs: 60
+    });
+    clock += 1_000;
+    ctrl.onStatsSample({
+      packetDelta: 16,
+      lossRate: 0,
+      jitterMs: 20,
+      actualBufferDelayMs: 900,
+      concealedRatio: 0,
+      autoDelayDrain: true,
+      slowNetwork: true,
+      ptimeMs: 60
+    });
+    expect(ctrl.consumeFlushRequest()).toBe(true);
+  });
+
+  test("messenger receipts chunk large unread batches <= 80 IDs and push heartbeat throttles during slow calls", () => {
+    const messengerCode = fs.readFileSync(path.resolve("web/js/messenger.js"), "utf8");
+    const pushCode = fs.readFileSync(path.resolve("web/js/push.js"), "utf8");
+    expect(messengerCode).toContain("RECEIPT_CHUNK_SIZE = 80");
+    expect(messengerCode).toContain("postReceiptChunks");
+    expect(messengerCode).toContain("status >= 400 && status < 500");
+    expect(pushCode).toContain("shouldThrottleForegroundHeartbeat");
+    expect(pushCode).toContain("foregroundInFlight");
   });
 });
 
@@ -389,6 +476,7 @@ describe("End-to-end simulated slow-2G/GPRS call lifecycle in calls.js", () => {
     }
 
     let simulateBlackhole = false;
+    let simulateRemoteMicPaused = false;
 
     class FakePeerConnection extends EventHub {
       static instances = [];
@@ -401,6 +489,7 @@ describe("End-to-end simulated slow-2G/GPRS call lifecycle in calls.js", () => {
         this.closed = false;
         this.statsPackets = 200;
         this.statsBytes = 10_000;
+        this.stunResponses = 50;
         this.setRemoteCalls = 0;
         this.receiver = { track: { kind: "audio", readyState: "live" }, jitterBufferTarget: null };
         this.senderParams = { encodings: [{}] };
@@ -444,9 +533,13 @@ describe("End-to-end simulated slow-2G/GPRS call lifecycle in calls.js", () => {
       restartIce() {}
       getReceivers() { return [this.receiver]; }
       async getStats() {
-        if (!simulateBlackhole) {
+        if (!simulateBlackhole && !simulateRemoteMicPaused) {
           this.statsPackets += 16;
           this.statsBytes += 1_500;
+          this.stunResponses += 1;
+        } else if (simulateRemoteMicPaused && !simulateBlackhole) {
+          // Remote iOS mic paused in background: 0 audio packets, BUT STUN keepalive responses still arrive!
+          this.stunResponses += 1;
         }
         return new Map([
           ["in", {
@@ -471,6 +564,8 @@ describe("End-to-end simulated slow-2G/GPRS call lifecycle in calls.js", () => {
             type: "candidate-pair",
             selected: true,
             currentRoundTripTime: 0.95,
+            responsesReceived: this.stunResponses,
+            bytesReceived: this.statsBytes,
             availableOutgoingBitrate: 18_000
           }]
         ]);
@@ -645,12 +740,27 @@ describe("End-to-end simulated slow-2G/GPRS call lifecycle in calls.js", () => {
     await flush();
     expect(pc.setRemoteCalls).toBe(1);
 
+    // Empty Chrome end-of-candidates string must NOT be posted as an ICE signal!
+    const icePostsBeforeEmpty = signalBodies.filter((s) => s.kind === "ice").length;
+    pc.dispatchEvent({ type: "icecandidate", candidate: { candidate: "", sdpMid: "0", sdpMLineIndex: 0 } });
+    await flush();
+    expect(signalBodies.filter((s) => s.kind === "ice")).toHaveLength(icePostsBeforeEmpty);
+
     // Connect peer and let live audio flow for 2 seconds
     pc.emitConnection("connected", "connected");
     await vi.advanceTimersByTimeAsync(2_200);
     await flush();
 
-    // Now simulate a silent cellular NAT/UDP blackhole (0 inbound packets while still "connected")!
+    // Remote iOS Safari backgrounds mic (0 audio packets, BUT STUN responses still arrive!)
+    // Must NOT falsely trigger an ICE restart!
+    const offersBeforeBgMic = signalBodies.filter((s) => s.kind === "offer").length;
+    simulateRemoteMicPaused = true;
+    await vi.advanceTimersByTimeAsync(15_000);
+    await flush(80);
+    expect(signalBodies.filter((s) => s.kind === "offer")).toHaveLength(offersBeforeBgMic);
+    simulateRemoteMicPaused = false;
+
+    // Now simulate a REAL silent cellular NAT/UDP blackhole (0 inbound packets AND 0 STUN responses)!
     const offersBeforeBlackhole = signalBodies.filter((s) => s.kind === "offer").length;
     simulateBlackhole = true;
     await vi.advanceTimersByTimeAsync(13_500);

@@ -125,6 +125,7 @@ let lastTelemetryLoggedAt = 0;
 let callTelemetrySummary = null;
 let silentMediaStallTicks = 0;
 let lastMediaStallRecoveryAt = 0;
+let lastTransportActivitySnapshot = null;
 let groupQualityMonitorTimer = null;
 
 function createFreshCallTelemetry() {
@@ -587,7 +588,14 @@ export function setupCalls() {
   });
   window.addEventListener("online", () => onNetworkAvailable("online"));
   window.addEventListener("pageshow", () => onNetworkAvailable("page-returned"));
-  window.addEventListener("focus", () => onNetworkAvailable("page-returned"));
+  window.addEventListener("focus", () => {
+    // Plain desktop Alt+Tab or window focus while WebRTC is actively checking/connecting
+    // must not tear down an in-progress ICE handshake into a hard PeerConnection rebuild.
+    const activelyNegotiating = peerConnection &&
+      (peerConnection.connectionState === "connecting" || peerConnection.iceConnectionState === "checking");
+    if (document.visibilityState === "visible" && activelyNegotiating) return;
+    onNetworkAvailable("page-returned");
+  });
   // NetworkInformation is optional in Safari; the ICE watchdog covers devices
   // where the browser never emits a network-change notification.
   try {
@@ -2052,7 +2060,7 @@ function attachPrewarmListeners(record) {
   pc.addEventListener("icecandidate", (event) => {
     if (record.promoted || record.disposed || prewarmedIncoming !== record) return;
     const candidate = event.candidate;
-    if (!candidate) return;
+    if (!candidate || !candidate.candidate) return;
     const candidateType = /\btyp (host|srflx|prflx|relay)\b/.exec(candidate.candidate)?.[1] ?? "неизвестно";
     if (candidateType === "relay") record.relayCandidateSeen = true;
     if (!record.firstLocalIceType) record.firstLocalIceType = candidateType;
@@ -2235,7 +2243,7 @@ function handleIncomingPreOfferEvent(event) {
 function bindPeerConnectionListeners(pc, discoveredCandidateTypes, profileSessionId) {
   pc.addEventListener("icecandidate", (event) => {
     if (!currentCall || peerConnection !== pc) return;
-    if (!event.candidate) {
+    if (!event.candidate || !event.candidate.candidate) {
       void iceBatcher.flushNow();
       return;
     }
@@ -2774,6 +2782,7 @@ function clearAutomaticRecoveryTimers() {
 function startQualityMonitoring(pc) {
   stopQualityMonitoring();
   silentMediaStallTicks = 0;
+  lastTransportActivitySnapshot = null;
   qualityMonitorTimer = setInterval(() => void sampleInboundAudioQuality(pc), QUALITY_SAMPLE_MS);
   void sampleInboundAudioQuality(pc);
 }
@@ -2784,6 +2793,7 @@ function stopQualityMonitoring() {
   lastInboundAudioStats = null;
   lastSelectedCallRoute = null;
   silentMediaStallTicks = 0;
+  lastTransportActivitySnapshot = null;
 }
 
 function startGroupQualityMonitoring() {
@@ -2842,6 +2852,8 @@ async function sampleInboundAudioQuality(pc) {
     }
     let inbound = null;
     let pairRttMs = null;
+    let pairResponsesReceived = null;
+    let pairBytesReceived = null;
     stats.forEach((report) => {
       const kind = report.kind ?? report.mediaType;
       if (!inbound && report.type === "inbound-rtp" && kind === "audio" && !report.isRemote) inbound = report;
@@ -2849,8 +2861,26 @@ async function sampleInboundAudioQuality(pc) {
         if (Number.isFinite(Number(report.currentRoundTripTime)) && Number(report.currentRoundTripTime) >= 0) {
           pairRttMs = Math.round(Number(report.currentRoundTripTime) * 1000);
         }
+        if (Number.isFinite(Number(report.responsesReceived)) && Number(report.responsesReceived) >= 0) {
+          pairResponsesReceived = Number(report.responsesReceived);
+        }
+        if (Number.isFinite(Number(report.bytesReceived)) && Number(report.bytesReceived) >= 0) {
+          pairBytesReceived = Number(report.bytesReceived);
+        }
       }
     });
+
+    const prevTransport = lastTransportActivitySnapshot;
+    lastTransportActivitySnapshot = {
+      responsesReceived: pairResponsesReceived,
+      bytesReceived: pairBytesReceived
+    };
+    const transportAlive = Boolean(
+      prevTransport && (
+        (pairResponsesReceived !== null && prevTransport.responsesReceived !== null && pairResponsesReceived > prevTransport.responsesReceived) ||
+        (pairBytesReceived !== null && prevTransport.bytesReceived !== null && pairBytesReceived > prevTransport.bytesReceived)
+      )
+    );
 
     let actualBufferDelayMs = null;
     let currentLossPct = null;
@@ -2876,12 +2906,13 @@ async function sampleInboundAudioQuality(pc) {
         const packetDelta = receivedDelta + lostDelta;
         const lossRate = packetDelta > 0 ? lostDelta / packetDelta : 0;
         currentLossPct = Math.round(lossRate * 100);
-        if (receivedDelta > 0) {
-          lastInboundPacketAt = Date.now();
+        if (receivedDelta > 0 || transportAlive) {
+          if (receivedDelta > 0) lastInboundPacketAt = Date.now();
           silentMediaStallTicks = 0;
         } else if (lastInboundPacketAt > 0 && !restartInFlight && !recoveryPending) {
-          // Bulbam strictly keeps usedtx=0, so even muted/silent peers continuously send
-          // RTP packets. Sustained zero inbound packets while "connected" means a NAT/UDP blackhole.
+          // Only trigger media-stall recovery when BOTH inbound audio packets AND
+          // ICE/STUN transport responses/bytes stop arriving (true NAT/UDP blackhole,
+          // NOT a remote peer whose iOS mic paused in background while transport is live).
           silentMediaStallTicks += 1;
           const stallThreshold = isSlowNetwork() ? 12 : 8;
           const nowMs = Date.now();
@@ -2924,13 +2955,17 @@ async function sampleInboundAudioQuality(pc) {
           }
         }
 
+        const slow = isSlowNetwork();
+        const ultraSlow = isUltraSlowNetwork();
         const transition = jitterController.onStatsSample({
           lossRate,
           jitterMs: current.jitterMs,
           packetDelta,
           actualBufferDelayMs,
           concealedRatio,
-          autoDelayDrain: settings.autoDelayDrain
+          autoDelayDrain: settings.autoDelayDrain,
+          slowNetwork: slow,
+          ptimeMs: ultraSlow ? 60 : (slow ? 40 : 20)
         });
         applyJitterBufferToPeer(pc, transition);
 
@@ -3897,7 +3932,7 @@ async function ensureGroupPeer(peerUserId, { iceServers: providedIceServers = nu
 
   pc.addEventListener("icecandidate", (event) => {
     if (!currentCall || groupPeers.get(peerUserId)?.pc !== pc) return;
-    if (!event.candidate) {
+    if (!event.candidate || !event.candidate.candidate) {
       void entry.iceBatcher.flushNow();
       return;
     }
@@ -4485,6 +4520,7 @@ function cleanupMedia() {
   callTelemetrySummary = null;
   silentMediaStallTicks = 0;
   lastMediaStallRecoveryAt = 0;
+  lastTransportActivitySnapshot = null;
   setCallActivityFlag(false);
   abortCallRequests();
   initialConnectionWatchdog.disarm();

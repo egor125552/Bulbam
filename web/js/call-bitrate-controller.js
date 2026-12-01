@@ -644,6 +644,7 @@ export function extractSenderNetworkSample(reports) {
 export function extractSmartSenderSample(reports, prevCounters = null) {
   let fractionLost = null;
   let roundTripTime = null;
+  let remoteRttMeasurements = null;
   let pairRtt = null;
   let availableOutgoingBitrate = null;
   let remoteJitter = null;
@@ -664,6 +665,8 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
       if (loss !== null) fractionLost = Math.max(0, Math.min(1, loss));
       const rtt = finiteNumber(report.roundTripTime);
       if (rtt !== null && rtt >= 0) roundTripTime = rtt;
+      const measurements = finiteNumber(report.roundTripTimeMeasurements);
+      if (measurements !== null && measurements >= 0) remoteRttMeasurements = measurements;
       const j = finiteNumber(report.jitter);
       if (j !== null && j >= 0) remoteJitter = j;
       const lost = finiteNumber(report.packetsLost);
@@ -751,8 +754,24 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
     }
   }
 
+  // RTCP remote-inbound-rtp.roundTripTime only refreshes every 3-5 seconds;
+  // between RTCP reports browsers keep returning the old peak value on every 1s poll,
+  // which previously slashed bitrate 4x in a row even after STUN pairRtt dropped to 80 ms!
+  const remoteRttStale = Boolean(
+    prevCounters &&
+    roundTripTime !== null &&
+    pairRtt !== null &&
+    (
+      (remoteRttMeasurements !== null && prevCounters.remoteRttMeasurements !== null && remoteRttMeasurements === prevCounters.remoteRttMeasurements) ||
+      (remoteRttMeasurements === null && prevCounters.remoteRtt === roundTripTime)
+    )
+  );
+  const effectiveRtt = remoteRttStale ? pairRtt : (roundTripTime ?? pairRtt);
+
   const counters = {
     remotePacketsLost,
+    remoteRtt: roundTripTime,
+    remoteRttMeasurements,
     outboundPacketsSent,
     outboundBytesSent,
     outboundTimestamp,
@@ -767,7 +786,7 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
       fractionLost,
       deltaLossRate,
       inboundLossRate,
-      roundTripTime: roundTripTime ?? pairRtt,
+      roundTripTime: effectiveRtt,
       jitter: remoteJitter ?? inboundJitter,
       availableOutgoingBitrate,
       actualSentKbps,

@@ -72,15 +72,19 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
     return Math.min(180, Math.max(55, Math.round(j * 2.2 + 30)));
   }
 
-  function effectiveFlushThresholdMs(jitterMs) {
+  function effectiveFlushThresholdMs(jitterMs, { slowNetwork = false, ptimeMs = 20 } = {}) {
     const j = Math.max(0, Number(jitterMs) || 0);
-    return Math.max(STUCK_FLUSH_DELAY_MS, Math.round(j * 4.5 + 280));
+    // Larger Opus frames (40-60 ms) and mobile Edge/TURN links naturally carry a higher
+    // NetEQ + OS hardware baseline buffer; raising the flush threshold prevents futile audio chops.
+    const floorMs = ptimeMs >= 60 ? 720 : (slowNetwork || ptimeMs >= 40 ? 640 : STUCK_FLUSH_DELAY_MS);
+    return Math.max(floorMs, Math.round(j * 4.5 + 280));
   }
 
   function effectiveFlushCooldownMs() {
     // Allow 2 honest flush attempts at 6s spacing; if NetEQ/Edge keeps delay unchanged,
-    // back off sharply (18s -> 36s -> 60s) so we stop chopping live speech.
+    // back off sharply (24s -> 48s -> 90s) so we stop chopping live speech.
     if (ineffectiveFlushes <= 1) return STUCK_FLUSH_COOLDOWN_MS;
+    if (ineffectiveFlushes >= 4) return 90_000;
     return Math.min(60_000, STUCK_FLUSH_COOLDOWN_MS * Math.pow(2, ineffectiveFlushes));
   }
 
@@ -90,7 +94,9 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
     packetDelta = 0,
     actualBufferDelayMs = null,
     concealedRatio = null,
-    autoDelayDrain = true
+    autoDelayDrain = true,
+    slowNetwork = false,
+    ptimeMs = 20
   } = {}) {
     if (!Number.isFinite(packetDelta) || packetDelta <= 0) {
       return { targetMs, changed: false };
@@ -119,7 +125,7 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
       const safeDelay = desiredSafeDelayMs(jitter);
       const excessOverSafe = actualDelay - safeDelay;
       const lossQuiet = loss <= HEALTHY_LOSS_RATE && concealed <= HEALTHY_CONCEALMENT_RATIO;
-      const flushThreshold = effectiveFlushThresholdMs(jitter);
+      const flushThreshold = effectiveFlushThresholdMs(jitter, { slowNetwork, ptimeMs });
 
       // If a previous flush genuinely lowered delay, clear backoff immediately.
       if (lastFlushDelayMs !== null && actualDelay < Math.min(flushThreshold, lastFlushDelayMs * 0.75)) {
