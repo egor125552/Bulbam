@@ -26,7 +26,11 @@ function scheduleHeartbeat(currentGeneration) {
   heartbeatTimer = setTimeout(async () => {
     heartbeatTimer = null;
     if (currentGeneration !== generation || !accountId) return;
-    await heartbeat();
+    // Never send periodic heartbeats while a call is active or the tab is hidden:
+    // background visibility leases expire naturally without congesting 2G uplinks.
+    if (!isCallActive() && (typeof document === "undefined" || document.visibilityState === "visible")) {
+      await heartbeat(true);
+    }
     scheduleHeartbeat(currentGeneration);
   }, delayMs);
 }
@@ -139,7 +143,7 @@ async function heartbeat(visible=document.visibilityState==="visible") {
   if (visible) heartbeatInFlight = true;
   try {
     await api("/api/v1/presence/heartbeat", {
-      method:"PUT",keepalive:!visible,body:JSON.stringify({visible}),retries:0
+      method:"PUT",keepalive:!visible,body:JSON.stringify({visible}),retries:0,timeoutMs:8_000
     });
   } catch {
     // Foreground lease expires automatically when the connection is lost.
@@ -168,7 +172,7 @@ async function refreshPresence() {
   logDiagnostic('Сеть','проверка присутствия запущена');
   const currentGeneration=generation;
   try {
-    const result=await api("/api/v1/presence", { retries: 0 });
+    const result=await api("/api/v1/presence", { retries: 0, timeoutMs: 10_000 });
     if(currentGeneration!==generation)return;
     statusList=Array.isArray(result.users)?result.users:[];
     logTraceEvent('Сеть','проверка присутствия завершена','',{count:statusList.length});

@@ -8,6 +8,7 @@ const SPEED_KEY = "bulbam.voice.playbackRate";
 const SPEEDS = [1, 1.5, 2];
 const CACHE_LIMIT = 30;
 const HEARTBEAT_MS = 5000;
+const SLOW_HEARTBEAT_MS = 15000;
 const LISTEN_GAP_MS = 1200;
 
 const controllers = new Map();
@@ -103,6 +104,7 @@ export function renderVoiceMessage(message, mine) {
     heardRanges: mergeRanges([...(voice.progress?.heardRanges ?? [])]),
     lastMediaTimeMs: initialPositionMs,
     lastProgressSentAt: 0,
+    progressInFlight: false,
     heartbeatTimer: null,
     remoteStaleTimer: null,
     remoteActiveUntil: 0,
@@ -388,7 +390,8 @@ function updateTime(controller) {
 function startHeartbeat(controller) {
   stopHeartbeat(controller);
   void sendProgress(controller, true, false);
-  controller.heartbeatTimer = setInterval(() => void sendProgress(controller, true, false), HEARTBEAT_MS);
+  const intervalMs = isSlowNetwork() ? SLOW_HEARTBEAT_MS : HEARTBEAT_MS;
+  controller.heartbeatTimer = setInterval(() => void sendProgress(controller, true, false), intervalMs);
 }
 
 function stopHeartbeat(controller) {
@@ -399,8 +402,10 @@ function stopHeartbeat(controller) {
 async function sendProgress(controller, active, completed) {
   if (controller.mine || controller.message.localState) return;
   const now = Date.now();
-  if (active && now - controller.lastProgressSentAt < HEARTBEAT_MS - 500) return;
+  const minInterval = isSlowNetwork() ? SLOW_HEARTBEAT_MS : HEARTBEAT_MS;
+  if (active && (controller.progressInFlight || now - controller.lastProgressSentAt < minInterval - 500)) return;
   controller.lastProgressSentAt = now;
+  controller.progressInFlight = true;
   try {
     const response = await fetch(
       `/api/v1/chats/${controller.message.conversationId}/messages/${controller.message.messageId}/voice/progress`,
@@ -424,6 +429,8 @@ async function sendProgress(controller, active, completed) {
     }
   } catch {
     // Playback remains usable offline; the next heartbeat carries the merged progress.
+  } finally {
+    controller.progressInFlight = false;
   }
 }
 
@@ -462,7 +469,8 @@ async function prefetchNextVoice(messageId) {
 }
 
 async function cacheVoice(message) {
-  if (!window.caches || message.voice.localUrl) return;
+  // Never re-download the entire voice file a second time on 2G/EDGE right after playback.
+  if (isSlowNetwork() || !window.caches || message.voice.localUrl) return;
   const account = getCurrentAccount();
   if (!account) return;
   try {

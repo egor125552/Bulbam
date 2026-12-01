@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { api, isSlowNetwork, isUltraSlowNetwork } from "./api.js";
 import { logDiagnostic } from "./diagnostics-log.js";
 import { translateText } from "./i18n.js";
 import {
@@ -16,6 +16,9 @@ import {
 const MAX_CLIENT_FILE_BYTES = 512 * 1024 * 1024;
 const PARALLEL_CHUNKS = 4;
 const CHUNK_RETRIES = 3;
+const SLOW_CHUNK_RETRIES = 5;
+const XHR_STALL_TIMEOUT_MS = 25_000;
+const SLOW_XHR_STALL_TIMEOUT_MS = 45_000;
 const VOICEOVER_MILESTONES = [25, 50, 75];
 
 const activeUploads = new Map();
@@ -160,12 +163,16 @@ async function runUploadJob(job) {
 
   try {
     if (!job.sessionId) {
+      const slowChunkSize = isUltraSlowNetwork()
+        ? 128 * 1024
+        : (isSlowNetwork() ? 256 * 1024 : null);
       const started = await api(`/api/v1/chats/${job.conversationId}/files/uploads`, {
         method: "POST",
         body: JSON.stringify({
           fileName: job.file.name || "file",
           mimeType: job.file.type || "application/octet-stream",
-          sizeBytes: job.file.size
+          sizeBytes: job.file.size,
+          ...(slowChunkSize ? { chunkSizeBytes: slowChunkSize } : {})
         })
       });
       if (job.status === "cancelled") {
@@ -197,7 +204,9 @@ async function runUploadJob(job) {
     }
 
     let cursor = 0;
-    const workerCount = Math.min(PARALLEL_CHUNKS, Math.max(1, pendingParts.length));
+    // On 2G/EDGE upload one chunk at a time so parallel uploads don't starve chat/WS/calls or trigger TCP retransmit storms.
+    const maxConcurrency = isSlowNetwork() ? 1 : PARALLEL_CHUNKS;
+    const workerCount = Math.min(maxConcurrency, Math.max(1, pendingParts.length));
     const workers = Array.from({ length: workerCount }, async () => {
       while (cursor < pendingParts.length) {
         if (job.status === "cancelled") return;
@@ -250,7 +259,8 @@ async function uploadChunkWithRetry(job, partNumber) {
   const slice = job.file.slice(start, end);
   let lastError = null;
 
-  for (let attempt = 1; attempt <= CHUNK_RETRIES; attempt += 1) {
+  const maxRetries = isSlowNetwork() ? SLOW_CHUNK_RETRIES : CHUNK_RETRIES;
+  for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
     if (job.status === "cancelled") return;
     try {
       await putChunkViaXhr(job, partNumber, slice);
@@ -266,8 +276,11 @@ async function uploadChunkWithRetry(job, partNumber) {
       if (error?.status && error.status >= 400 && error.status < 500 && error.status !== 429) {
         throw error;
       }
-      if (attempt < CHUNK_RETRIES) {
-        await delay(attempt * 600);
+      if (attempt < maxRetries) {
+        const backoffMs = isSlowNetwork()
+          ? Math.min(10_000, 1_500 * (2 ** (attempt - 1)))
+          : attempt * 600;
+        await delay(backoffMs);
       }
     }
   }
@@ -283,8 +296,27 @@ function putChunkViaXhr(job, partNumber, blob) {
     xhr.withCredentials = true;
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
 
+    const stallTimeoutMs = isSlowNetwork() ? SLOW_XHR_STALL_TIMEOUT_MS : XHR_STALL_TIMEOUT_MS;
+    let stalled = false;
+    let stallTimer = null;
+    const clearStallTimer = () => {
+      if (stallTimer !== null) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const armStallTimer = () => {
+      clearStallTimer();
+      stallTimer = setTimeout(() => {
+        stalled = true;
+        try { xhr.abort(); } catch {}
+      }, stallTimeoutMs);
+    };
+    armStallTimer();
+
     xhr.upload.addEventListener("progress", (event) => {
       if (job.status === "cancelled") return;
+      armStallTimer();
       const loaded = event.lengthComputable
         ? Math.min(blob.size, event.loaded)
         : Math.min(blob.size, event.loaded || 0);
@@ -293,6 +325,7 @@ function putChunkViaXhr(job, partNumber, blob) {
     });
 
     xhr.addEventListener("load", () => {
+      clearStallTimer();
       job.activeXhrs.delete(xhr);
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve();
@@ -310,13 +343,15 @@ function putChunkViaXhr(job, partNumber, blob) {
     });
 
     xhr.addEventListener("error", () => {
+      clearStallTimer();
       job.activeXhrs.delete(xhr);
       reject(new Error("Потеряно соединение при передаче файла."));
     });
 
     xhr.addEventListener("abort", () => {
+      clearStallTimer();
       job.activeXhrs.delete(xhr);
-      reject(new Error("Загрузка отменена."));
+      reject(new Error(stalled ? "Потеряно соединение при передаче файла." : "Загрузка отменена."));
     });
 
     xhr.send(blob);

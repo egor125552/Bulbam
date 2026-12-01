@@ -38,7 +38,7 @@ export class FileMessageService {
       0,
       {
         kind: "file",
-        chunkSizeBytes: FILE_CHUNK_SIZE_BYTES,
+        chunkSizeBytes: input.chunkSizeBytes ?? FILE_CHUNK_SIZE_BYTES,
         fileName: input.fileName,
         mediaKind: input.mediaKind
       }

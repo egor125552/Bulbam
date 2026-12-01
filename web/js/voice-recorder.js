@@ -3,7 +3,7 @@ import { rawVoiceConstraints, keepVoiceRaw } from "./voice-raw-capture.js";
 import { logDiagnostic, logTraceEvent, diagnosticErrorName } from "./diagnostics-log.js";
 import { explainMicrophoneError } from "./microphone-permissions.js";
 import { isDetailedHelpEnabled } from "./accessibility-help.js";
-import { api } from "./api.js";
+import { api, isSlowNetwork } from "./api.js";
 import { announce, getCurrentAccount } from "./ui.js";
 import {
   acceptExternalMessage,
@@ -594,9 +594,15 @@ async function ensureDraftUpload(draft) {
     }
   }
 
+  const uploadInitBody = {
+    mimeType: draft.mimeType,
+    bitrateBps: draft.bitrateBps,
+    // On 2G/EDGE use 64 KiB chunks so transient drops lose at most 64 KiB instead of 256 KiB.
+    ...(isSlowNetwork() ? { chunkSizeBytes: 64 * 1024 } : {})
+  };
   const result = await api(`/api/v1/chats/${draft.conversationId}/voice/uploads`, {
     method: "POST",
-    body: JSON.stringify({ mimeType: draft.mimeType, bitrateBps: draft.bitrateBps })
+    body: JSON.stringify(uploadInitBody)
   });
   const upload = {
     ...result.upload,
