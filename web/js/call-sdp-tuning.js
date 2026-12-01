@@ -1,8 +1,11 @@
-// Pure SDP tuning for resilient Opus calls on poor mobile networks.
+// Pure SDP tuning for resilient Opus calls on poor and ultra-slow mobile networks.
 // Enables in-band FEC for packet-loss resilience without ever enabling DTX
 // (continuous audio comfort is preserved per user requirement).
+// On slow/2G/GPRS links, raises Opus packetization (ptime=40/60 ms) to cut
+// IP/UDP/SRTP/TURN header overhead by 50–67%, focuses speech on wideband 16 kHz
+// SILK mode, and caps maxaveragebitrate from packet #1 (vital on Safari/WebKit).
 
-export function tuneOpusSdp(sdp, profileId = "normal") {
+export function tuneOpusSdp(sdp, profileId = "normal", options = {}) {
   if (typeof sdp !== "string" || !sdp.trim()) return sdp;
 
   const lineEnding = sdp.includes("\r\n") ? "\r\n" : "\n";
@@ -15,14 +18,34 @@ export function tuneOpusSdp(sdp, profileId = "normal") {
   }
   if (!opusPayloadTypes.size) return sdp;
 
+  const ultraSlow = Boolean(options?.ultraSlowNetwork);
+  const slow = Boolean(options?.slowNetwork || ultraSlow);
+  const explicitPtime = Number(options?.ptime);
+  const explicitMaxPtime = Number(options?.maxptime);
+  const explicitMaxAvgBitrate = Number(options?.maxAverageBitrate ?? options?.initialMaxBitrate);
+
+  const ptimeMs = Number.isFinite(explicitPtime) && explicitPtime >= 10
+    ? Math.max(10, Math.min(60, Math.round(explicitPtime)))
+    : (ultraSlow ? 60 : (slow ? 40 : null));
+  const maxPtimeMs = Number.isFinite(explicitMaxPtime) && explicitMaxPtime >= 20
+    ? Math.max(20, Math.min(120, Math.round(explicitMaxPtime)))
+    : (ptimeMs ? Math.max(60, ptimeMs) : null);
+
   const isMusic = profileId === "music";
   const isStudio = profileId === "studio";
   const desiredParams = new Map([
-    ["minptime", "10"],
+    ["minptime", slow ? "20" : "10"],
     ["useinbandfec", "1"],
     ["usedtx", "0"]
   ]);
-  if (isMusic) {
+  if (ultraSlow) {
+    // At 6–12 kbps on GPRS / slow-2G, mono wideband SILK (16 kHz) dramatically
+    // outperforms fullband/stereo and avoids robotic high-frequency starvation.
+    desiredParams.set("stereo", "0");
+    desiredParams.set("sprop-stereo", "0");
+    desiredParams.set("maxplaybackrate", "16000");
+    desiredParams.set("sprop-maxcapturerate", "16000");
+  } else if (isMusic) {
     desiredParams.set("stereo", "1");
     desiredParams.set("sprop-stereo", "1");
     desiredParams.set("maxplaybackrate", "48000");
@@ -32,10 +55,21 @@ export function tuneOpusSdp(sdp, profileId = "normal") {
   } else {
     desiredParams.set("stereo", "0");
     desiredParams.set("sprop-stereo", "0");
+    if (slow) {
+      desiredParams.set("maxplaybackrate", "16000");
+      desiredParams.set("sprop-maxcapturerate", "16000");
+    }
+  }
+
+  const targetMaxAverageBitrate = Number.isFinite(explicitMaxAvgBitrate) && explicitMaxAvgBitrate > 0
+    ? Math.max(6_000, Math.min(510_000, Math.round(explicitMaxAvgBitrate)))
+    : (ultraSlow ? 12_000 : (slow ? (isMusic ? 32_000 : 20_000) : null));
+  if (targetMaxAverageBitrate) {
+    desiredParams.set("maxaveragebitrate", String(targetMaxAverageBitrate));
   }
 
   const seenFmtp = new Set();
-  const updated = lines.map((line) => {
+  let updated = lines.map((line) => {
     const match = /^a=fmtp:(\d+)\s+(.*)$/i.exec(line);
     if (!match || !opusPayloadTypes.has(match[1])) return line;
     const pt = match[1];
@@ -58,10 +92,73 @@ export function tuneOpusSdp(sdp, profileId = "normal") {
         out.push(`a=fmtp:${match[1]} ${formatFmtpParams(desiredParams)}`);
       }
     }
-    return out.join(lineEnding);
+    updated = out;
+  }
+
+  if (ptimeMs) {
+    updated = applyAudioPacketizationLines(updated, ptimeMs, maxPtimeMs);
   }
 
   return updated.join(lineEnding);
+}
+
+// Estimates real on-the-wire audio bitrate (Opus payload + IP/UDP/SRTP/TURN headers)
+// to verify packetization gains on 2G/GPRS/EDGE networks.
+export function estimateAudioWireBitrateBps({
+  opusBitrateBps = 12_000,
+  ptimeMs = 20,
+  turnRelay = true,
+  ipv6 = false
+} = {}) {
+  const safeOpus = Math.max(0, Number(opusBitrateBps) || 0);
+  const safePtime = Math.max(10, Number(ptimeMs) || 20);
+  const packetsPerSec = 1000 / safePtime;
+  // IPv4 (20B) or IPv6 (40B) + UDP (8B) + RTP (12B) + SRTP HMAC tag (10B) + TURN ChannelData (4B)
+  const headerBytes = (ipv6 ? 40 : 20) + 8 + 12 + 10 + (turnRelay ? 4 : 0);
+  const headerBps = Math.round(packetsPerSec * headerBytes * 8);
+  return {
+    opusBitrateBps: Math.round(safeOpus),
+    headerBps,
+    totalWireBps: Math.round(safeOpus + headerBps),
+    packetsPerSec: Number(packetsPerSec.toFixed(2))
+  };
+}
+
+function applyAudioPacketizationLines(lines, ptimeMs, maxPtimeMs) {
+  const audioStart = lines.findIndex((line) => /^m=audio\b/i.test(line));
+  if (audioStart === -1) return lines;
+  let audioEnd = lines.length;
+  for (let i = audioStart + 1; i < lines.length; i += 1) {
+    if (/^m=/i.test(lines[i])) {
+      audioEnd = i;
+      break;
+    }
+  }
+
+  let hasPtime = false;
+  let hasMaxPtime = false;
+  let lastAudioFmtpIndex = audioStart;
+  const out = [...lines];
+  for (let i = audioStart + 1; i < audioEnd; i += 1) {
+    const trimmed = out[i].trim();
+    if (/^a=fmtp:/i.test(trimmed) || /^a=rtpmap:/i.test(trimmed)) {
+      lastAudioFmtpIndex = i;
+    } else if (/^a=ptime:/i.test(trimmed)) {
+      out[i] = `a=ptime:${ptimeMs}`;
+      hasPtime = true;
+    } else if (/^a=maxptime:/i.test(trimmed) && maxPtimeMs) {
+      out[i] = `a=maxptime:${maxPtimeMs}`;
+      hasMaxPtime = true;
+    }
+  }
+
+  const toInsert = [];
+  if (!hasPtime) toInsert.push(`a=ptime:${ptimeMs}`);
+  if (maxPtimeMs && !hasMaxPtime) toInsert.push(`a=maxptime:${maxPtimeMs}`);
+  if (toInsert.length) {
+    out.splice(lastAudioFmtpIndex + 1, 0, ...toInsert);
+  }
+  return out;
 }
 
 // Strips embedded ICE candidate lines from a caller pre-offer before the callee

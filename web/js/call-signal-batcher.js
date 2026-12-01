@@ -6,7 +6,9 @@ export function createIceCandidateBatcher({
   windowMs = 90,
   maxBatch = 8,
   immediateFirst = false,
+  shouldDelayFirst = null,
   isUrgent = null,
+  prioritize = null,
   setTimer = setTimeout,
   clearTimer = clearTimeout
 }) {
@@ -31,7 +33,8 @@ export function createIceCandidateBatcher({
   function push(item) {
     queue.push(item);
     const urgent = typeof isUrgent === "function" && Boolean(isUrgent(item));
-    const leadingEdge = immediateFirst && !flushedInEpoch;
+    const delayFirst = typeof shouldDelayFirst === "function" && Boolean(shouldDelayFirst(item));
+    const leadingEdge = immediateFirst && !flushedInEpoch && !delayFirst;
     if (leadingEdge || urgent || queue.length >= maxBatch) {
       void flushNow();
       return;
@@ -45,9 +48,12 @@ export function createIceCandidateBatcher({
       timer = null;
     }
     if (!queue.length) return;
-    const batch = queue;
+    const rawBatch = queue;
     queue = [];
     flushedInEpoch = true;
+    const batch = typeof prioritize === "function" && rawBatch.length > 1
+      ? [...rawBatch].sort((a, b) => Number(prioritize(b) || 0) - Number(prioritize(a) || 0))
+      : rawBatch;
     const currentEpoch = epoch;
     await flush(batch, currentEpoch);
   }

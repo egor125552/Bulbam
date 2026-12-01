@@ -12,7 +12,7 @@ import { matchesCallResponse, createRequestEpoch } from "./call-request-guards.j
 import { explainMicrophoneError } from "./microphone-permissions.js";
 import { classifyIceCandidate } from "./call-recovery-utils.js";
 import { describeCallDiagnostics, selectedCallRoute, formatCallDuration, turnAvailable, isTemporaryTurnOnly, setTemporaryTurnOnly, callIcePolicy } from "./call-monitor.js";
-import { api, isSlowNetwork } from "./api.js";
+import { api, isSlowNetwork, isUltraSlowNetwork, reportSlowNetworkSignal } from "./api.js";
 import { getCallSettings } from "./call-settings.js";
 import {
   applySelectedAudioProfileToTrack,
@@ -26,6 +26,7 @@ import { tuneOpusSdp, stripSdpCandidates } from "./call-sdp-tuning.js";
 import { createIceCandidateBatcher } from "./call-signal-batcher.js";
 import { computeCallPollingIntervals } from "./call-polling-policy.js";
 import {
+  initialBitrateForNetwork,
   stepAdaptiveBitrateWithStats,
   markBitrateNetworkRecovered,
   stopAdaptiveBitrate,
@@ -122,6 +123,9 @@ let callSessionGeneration = 0;
 let lastInboundPacketAt = 0;
 let lastTelemetryLoggedAt = 0;
 let callTelemetrySummary = null;
+let silentMediaStallTicks = 0;
+let lastMediaStallRecoveryAt = 0;
+let groupQualityMonitorTimer = null;
 
 function createFreshCallTelemetry() {
   return {
@@ -244,6 +248,31 @@ function isRelayCandidateSignal(item) {
   return typeof text === "string" && /\btyp relay\b/.test(text);
 }
 
+function shouldDelaySlowLocalCandidate(item) {
+  if (!isSlowNetwork()) return false;
+  // On slow 2G/EDGE links, coalesce host & srflx into one compact HTTP POST
+  // until TURN relay arrives (which flushes immediately via isUrgent) or the 220 ms window ends.
+  return !isRelayCandidateSignal(item);
+}
+
+function iceCandidatePriority(item) {
+  const text = item?.payload?.candidate;
+  if (typeof text !== "string") return 0;
+  if (/\btyp relay\b/.test(text)) return 3;
+  if (/\btyp srflx\b/.test(text)) return 2;
+  if (/\btyp prflx\b/.test(text)) return 1;
+  return 0;
+}
+
+function handleWebRtcNetworkHealth(health) {
+  if (!health?.severity) return;
+  const wasSlow = isSlowNetwork();
+  reportSlowNetworkSignal({ severity: health.severity });
+  if (!wasSlow && isSlowNetwork()) {
+    syncCallPollingCadence();
+  }
+}
+
 function hasFreshTurnCache() {
   return Boolean(
     lastIceServers &&
@@ -326,7 +355,9 @@ const iceBatcher = createIceCandidateBatcher({
   windowMs: () => (isSlowNetwork() ? 220 : 40),
   maxBatch: 8,
   immediateFirst: true,
-  isUrgent: isRelayCandidateSignal
+  shouldDelayFirst: shouldDelaySlowLocalCandidate,
+  isUrgent: isRelayCandidateSignal,
+  prioritize: iceCandidatePriority
 });
 const recoveryGate = createRecoveryGate();
 const INITIAL_CONNECTION_WATCHDOG_MS = 5_500;
@@ -1797,9 +1828,18 @@ async function handleCallEvent(event) {
   }
 }
 
-async function applyLocalDescriptionWithOpusTuning(pc, description) {
-  const profileId = getSelectedAudioProfile().id;
-  const tunedSdp = tuneOpusSdp(description.sdp, profileId);
+async function applyLocalDescriptionWithOpusTuning(pc, description, { peerCount = 1 } = {}) {
+  const profile = getSelectedAudioProfile();
+  const slowNetwork = isSlowNetwork();
+  const ultraSlowNetwork = isUltraSlowNetwork();
+  const initialMaxBitrate = (slowNetwork || ultraSlowNetwork)
+    ? initialBitrateForNetwork(profile, null, { slowNetwork, ultraSlowNetwork, peerCount })
+    : null;
+  const tunedSdp = tuneOpusSdp(description.sdp, profile.id, {
+    slowNetwork,
+    ultraSlowNetwork,
+    initialMaxBitrate
+  });
   const tuned = tunedSdp !== description.sdp ? { type: description.type, sdp: tunedSdp } : description;
   try {
     await pc.setLocalDescription(tuned);
@@ -1956,10 +1996,11 @@ function createPeerConnectionWithRoutePool(iceServers) {
     iceServers,
     iceTransportPolicy: callIcePolicy(iceServers,isTemporaryTurnOnly())
   };
+  const poolSize = isUltraSlowNetwork() ? 1 : (isSlowNetwork() ? 2 : ICE_CANDIDATE_POOL_SIZE);
   try {
     return new RTCPeerConnection({
       ...baseConfiguration,
-      iceCandidatePoolSize: ICE_CANDIDATE_POOL_SIZE
+      iceCandidatePoolSize: poolSize
     });
   } catch {
     // Older WebKit builds may reject candidate pooling. Keep normal trickle ICE working.
@@ -2345,6 +2386,7 @@ async function attachLocalStreamToPeerConnection(pc, stream, profileSessionId = 
     void tuneAudioSender(sender, undefined, {
       managedExternally: true,
       slowNetwork: isSlowNetwork(),
+      ultraSlowNetwork: isUltraSlowNetwork(),
       onBitrateChange: handleBitrateChangeEvent
     }).catch(() => {});
   }
@@ -2420,6 +2462,7 @@ async function createPeerConnection({ iceServers: providedIceServers = null, ref
         void tuneAudioSender(sender, undefined, {
           managedExternally: true,
           slowNetwork: isSlowNetwork(),
+          ultraSlowNetwork: isUltraSlowNetwork(),
           onBitrateChange: handleBitrateChangeEvent
         }).catch(() => {});
       }
@@ -2491,8 +2534,11 @@ function startFirstAudioFrameProbe(pc, sessionId) {
       logProfilerSummaryOnce(sessionId);
       return;
     }
-    if (firstAudioProbeAttempts < 50) {
-      firstAudioProbeTimer = setTimeout(() => void poll(), 40);
+    const slow = isSlowNetwork();
+    const maxAttempts = slow ? 25 : 50;
+    const probeIntervalMs = slow ? 120 : 40;
+    if (firstAudioProbeAttempts < maxAttempts) {
+      firstAudioProbeTimer = setTimeout(() => void poll(), probeIntervalMs);
     } else {
       logProfilerSummaryOnce(sessionId);
     }
@@ -2727,6 +2773,7 @@ function clearAutomaticRecoveryTimers() {
 
 function startQualityMonitoring(pc) {
   stopQualityMonitoring();
+  silentMediaStallTicks = 0;
   qualityMonitorTimer = setInterval(() => void sampleInboundAudioQuality(pc), QUALITY_SAMPLE_MS);
   void sampleInboundAudioQuality(pc);
 }
@@ -2736,6 +2783,46 @@ function stopQualityMonitoring() {
   qualityMonitorTimer = null;
   lastInboundAudioStats = null;
   lastSelectedCallRoute = null;
+  silentMediaStallTicks = 0;
+}
+
+function startGroupQualityMonitoring() {
+  if (groupQualityMonitorTimer || !groupPeers.size) return;
+  groupQualityMonitorTimer = setInterval(() => void sampleGroupAudioQuality(), QUALITY_SAMPLE_MS);
+}
+
+function stopGroupQualityMonitoring() {
+  clearInterval(groupQualityMonitorTimer);
+  groupQualityMonitorTimer = null;
+}
+
+async function sampleGroupAudioQuality() {
+  if (!currentCall || !isGroupCall(currentCall) || !groupPeers.size) {
+    stopGroupQualityMonitoring();
+    return;
+  }
+  const settings = getCallSettings();
+  const profile = getSelectedAudioProfile();
+  const slowNetwork = isSlowNetwork();
+  const ultraSlowNetwork = isUltraSlowNetwork();
+  const peerCount = Math.max(1, groupPeers.size);
+  for (const entry of groupPeers.values()) {
+    const pc = entry.pc;
+    if (!pc || pc.connectionState !== "connected" || typeof pc.getStats !== "function") continue;
+    const sender = pc.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
+    if (!sender) continue;
+    try {
+      const stats = await pc.getStats();
+      await stepAdaptiveBitrateWithStats(sender, profile, stats, {
+        enabled: settings.smartAutoBitrate,
+        slowNetwork,
+        ultraSlowNetwork,
+        peerCount,
+        onNetworkHealth: handleWebRtcNetworkHealth,
+        onBitrateChange: handleBitrateChangeEvent
+      });
+    } catch {}
+  }
 }
 
 async function sampleInboundAudioQuality(pc) {
@@ -2748,6 +2835,8 @@ async function sampleInboundAudioQuality(pc) {
       await stepAdaptiveBitrateWithStats(audioSender, getSelectedAudioProfile(), stats, {
         enabled: settings.smartAutoBitrate,
         slowNetwork: isSlowNetwork(),
+        ultraSlowNetwork: isUltraSlowNetwork(),
+        onNetworkHealth: handleWebRtcNetworkHealth,
         onBitrateChange: handleBitrateChangeEvent
       });
     }
@@ -2789,6 +2878,23 @@ async function sampleInboundAudioQuality(pc) {
         currentLossPct = Math.round(lossRate * 100);
         if (receivedDelta > 0) {
           lastInboundPacketAt = Date.now();
+          silentMediaStallTicks = 0;
+        } else if (lastInboundPacketAt > 0 && !restartInFlight && !recoveryPending) {
+          // Bulbam strictly keeps usedtx=0, so even muted/silent peers continuously send
+          // RTP packets. Sustained zero inbound packets while "connected" means a NAT/UDP blackhole.
+          silentMediaStallTicks += 1;
+          const stallThreshold = isSlowNetwork() ? 12 : 8;
+          const nowMs = Date.now();
+          if (
+            silentMediaStallTicks >= stallThreshold &&
+            settings.autoRecovery &&
+            (nowMs - lastMediaStallRecoveryAt) >= 30_000
+          ) {
+            silentMediaStallTicks = 0;
+            lastMediaStallRecoveryAt = nowMs;
+            logCallEvent("восстановление", "маршрут изменился");
+            void recoverCallConnection({ hard: false, reason: "media-stall", force: true });
+          }
         }
 
         if (
@@ -2998,7 +3104,14 @@ function applyAudioProfileDuringCall() {
       for (const activeSender of allSenders) {
         trace("настройка кодировщика начало");
         try {
-          await tuneAudioSender(activeSender, profile.id, { managedExternally: true });
+          await tuneAudioSender(activeSender, profile.id, {
+            managedExternally: true,
+            slowNetwork: isSlowNetwork(),
+            ultraSlowNetwork: isUltraSlowNetwork(),
+            peerCount: isGroupCall(currentCall) ? Math.max(1, groupPeers.size) : 1,
+            preserveCurrent: true,
+            onBitrateChange: handleBitrateChangeEvent
+          });
           trace("настройка кодировщика успешно");
         } catch (error) {
           trace("настройка кодировщика ошибка", diagnosticErrorName(error));
@@ -3030,6 +3143,7 @@ async function sendSignal(kind, payload, { targetUserId = null } = {}) {
     const result = await api(path, {
       method: "POST",
       retries,
+      timeoutMs: isSlowNetwork() ? 12_000 : 8_000,
       signal,
       body: JSON.stringify(body)
     });
@@ -3064,6 +3178,7 @@ async function flushIceCandidateBatch(signals) {
     const result = await api(path, {
       method: "POST",
       retries: 1,
+      timeoutMs: isSlowNetwork() ? 12_000 : 8_000,
       signal: ensureCallAbortSignal(),
       body: JSON.stringify({ signals })
     });
@@ -3192,6 +3307,13 @@ async function processSignal(signal) {
     }
     if (signal.kind === "answer") {
       if (signal.payload?.negotiationId && signal.payload.negotiationId !== localNegotiationId) {
+        processedSignalSequences.add(signal.sequence);
+        return true;
+      }
+      if (
+        (pc.remoteDescription?.type === "answer" && pc.remoteDescription?.sdp === signal.payload.sdp) ||
+        (pc.signalingState === "stable" && pc.remoteDescription?.type === "answer")
+      ) {
         processedSignalSequences.add(signal.sequence);
         return true;
       }
@@ -3355,13 +3477,13 @@ async function pollCallState() {
       clearTimeout(ringTimeout);
       ringTimeout = null;
       if (latest.direction === "outgoing") {
-        if (recoveryPending || !localStream) {
+        if (recoveryPending || (!localStream && !outgoingMicPending)) {
           recoveryPending = true;
           showRecoveredCall("Собеседник ответил. Нажмите «Восстановить звук».");
           startStatePolling();
         } else {
           showConnectedControls("Ответ получен. Соединяю звук…");
-          await beginOfferIfNeeded();
+          await beginOfferIfNeeded({ allowDeferredMic: !localStream && outgoingMicPending });
         }
       } else if (!answeredLocally) {
         finishCall("На звонок ответили на другом устройстве.");
@@ -3456,7 +3578,10 @@ async function getIceServers({ refresh = false } = {}) {
     const requestToken = iceRequestEpoch.token();
     logCallEvent("запрос TURN", "обновление серверов");
     callProfiler.mark("ice_fetch_start", profileSessionId);
-    iceServersPromise = api("/api/v1/calls/ice")
+    iceServersPromise = api("/api/v1/calls/ice", {
+      timeoutMs: isSlowNetwork() ? 10_000 : 7_000,
+      retries: 1
+    })
       .then((result) => {
         if (!iceRequestEpoch.isCurrent(requestToken)) return FALLBACK_ICE_SERVERS;
         const servers = Array.isArray(result.iceServers) ? result.iceServers : [];
@@ -3528,7 +3653,14 @@ async function recoverLocalMicrophoneTrack() {
       if (sender && typeof sender.replaceTrack === "function") {
         try {
           await sender.replaceTrack(freshTrack);
-          await tuneAudioSender(sender, undefined, { managedExternally: true });
+          await tuneAudioSender(sender, undefined, {
+            managedExternally: true,
+            slowNetwork: isSlowNetwork(),
+            ultraSlowNetwork: isUltraSlowNetwork(),
+            peerCount: isGroupCall(currentCall) ? Math.max(1, groupPeers.size) : 1,
+            preserveCurrent: true,
+            onBitrateChange: handleBitrateChangeEvent
+          });
         } catch {}
       }
     }
@@ -3741,17 +3873,25 @@ async function ensureGroupPeer(peerUserId, { iceServers: providedIceServers = nu
   };
   entry.iceBatcher = createIceCandidateBatcher({
     flush: (signals) => flushGroupIceBatch(peerUserId, signals),
-    windowMs: 40,
+    windowMs: () => (isSlowNetwork() ? 220 : 40),
     maxBatch: 8,
     immediateFirst: true,
-    isUrgent: isRelayCandidateSignal
+    shouldDelayFirst: shouldDelaySlowLocalCandidate,
+    isUrgent: isRelayCandidateSignal,
+    prioritize: iceCandidatePriority
   });
   groupPeers.set(peerUserId, entry);
 
   for (const track of localStream.getTracks()) {
     const sender = pc.addTrack(track, localStream);
     if (track.kind === "audio") {
-      void tuneAudioSender(sender, undefined, { managedExternally: true }).catch(() => {});
+      void tuneAudioSender(sender, undefined, {
+        managedExternally: true,
+        slowNetwork: isSlowNetwork(),
+        ultraSlowNetwork: isUltraSlowNetwork(),
+        peerCount: Math.max(1, groupPeers.size),
+        onBitrateChange: handleBitrateChangeEvent
+      }).catch(() => {});
     }
   }
 
@@ -3809,6 +3949,7 @@ async function ensureGroupPeer(peerUserId, { iceServers: providedIceServers = nu
       entry.disconnectTimer = null;
       entry.recoveryWatchdog = null;
       entry.recoveryAttempt = 0;
+      startGroupQualityMonitoring();
       setCallStatus(groupCallStatusText());
       return;
     }
@@ -3821,7 +3962,7 @@ async function ensureGroupPeer(peerUserId, { iceServers: providedIceServers = nu
           if (pc.connectionState === "disconnected" || pc.connectionState === "failed") {
             void recoverGroupPeer(peerUserId, "connection-disconnected", false);
           }
-        }, DISCONNECT_RECOVERY_GRACE_MS);
+        }, effectiveDisconnectGraceMs());
       }
       return;
     }
@@ -3841,7 +3982,9 @@ async function sendGroupOffer(entry, { iceRestart = false, recoveryMode = null }
   try {
     entry.localNegotiationId = crypto.randomUUID();
     const rawOffer = await entry.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
-    const offer = await applyLocalDescriptionWithOpusTuning(entry.pc, rawOffer);
+    const offer = await applyLocalDescriptionWithOpusTuning(entry.pc, rawOffer, {
+      peerCount: Math.max(1, groupPeers.size)
+    });
     entry.offerStarted = true;
     const payload = {
       type: offer.type,
@@ -3870,6 +4013,8 @@ async function flushGroupIceBatch(peerUserId, signals) {
     const result = await api(callPath("/signals"), {
       method: "POST",
       retries: 1,
+      timeoutMs: isSlowNetwork() ? 12_000 : 8_000,
+      signal: ensureCallAbortSignal(),
       body: JSON.stringify({ signals })
     });
     if (currentCall?.callId !== sendingCallId) return;
@@ -3919,7 +4064,9 @@ async function processGroupSignal(signal) {
       await entry.pc.setRemoteDescription({ type: signal.payload.type, sdp: signal.payload.sdp });
       await flushGroupRemoteCandidates(entry);
       const rawAnswer = await entry.pc.createAnswer();
-      const answer = await applyLocalDescriptionWithOpusTuning(entry.pc, rawAnswer);
+      const answer = await applyLocalDescriptionWithOpusTuning(entry.pc, rawAnswer, {
+        peerCount: Math.max(1, groupPeers.size)
+      });
       await sendSignal("answer", {
         type: answer.type,
         sdp: answer.sdp,
@@ -3984,7 +4131,8 @@ async function recoverGroupPeer(peerUserId, reason, hard) {
   if (!entry) return;
   entry.recoveryAttempt += 1;
   if (shouldInitiateOffer(account?.userId, peerUserId)) {
-    const freshIce = await getIceServers({ refresh: true });
+    const shouldRefreshIce = !hasFreshTurnCache() || hard || !isSlowNetwork();
+    const freshIce = await getIceServers({ refresh: shouldRefreshIce });
     if (hard || entry.pc.signalingState !== "stable") {
       removeGroupPeer(peerUserId);
       entry = await ensureGroupPeer(peerUserId, { iceServers: freshIce });
@@ -4023,6 +4171,7 @@ function removeGroupPeer(peerUserId) {
 }
 
 function cleanupGroupPeers() {
+  stopGroupQualityMonitoring();
   for (const peerId of [...groupPeers.keys()]) {
     removeGroupPeer(peerId);
   }
@@ -4334,6 +4483,8 @@ function cleanupMedia() {
   lastInboundPacketAt = 0;
   lastTelemetryLoggedAt = 0;
   callTelemetrySummary = null;
+  silentMediaStallTicks = 0;
+  lastMediaStallRecoveryAt = 0;
   setCallActivityFlag(false);
   abortCallRequests();
   initialConnectionWatchdog.disarm();

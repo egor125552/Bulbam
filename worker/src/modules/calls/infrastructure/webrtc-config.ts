@@ -149,7 +149,8 @@ async function cloudflareTurnIceServers(env: Env): Promise<IceServer[]> {
           authorization: `Bearer ${token}`,
           "content-type": "application/json"
         },
-        body: JSON.stringify({ ttl })
+        body: JSON.stringify({ ttl }),
+        signal: AbortSignal.timeout(5_000)
       }
     );
     if (!response.ok) {

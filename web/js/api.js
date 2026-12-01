@@ -6,24 +6,55 @@ const RETRYABLE_STATUSES = new Set([408, 502, 503, 504]);
 const RETRY_DELAYS_MS = [450, 1100];
 const SLOW_RETRY_DELAYS_MS = [850, 2200];
 let observedSlowNetworkUntil = 0;
+let observedWebRtcSlowUntil = 0;
+let observedWebRtcUltraSlowUntil = 0;
 let observedHttpRttMs = 0;
 
 export function getObservedHttpRttMs() {
   return observedHttpRttMs;
 }
 
-export function isSlowNetwork() {
+export function reportSlowNetworkSignal({ severity = "slow", ttlMs = 120_000 } = {}) {
+  const duration = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : 120_000;
+  const until = Date.now() + duration;
+  observedWebRtcSlowUntil = Math.max(observedWebRtcSlowUntil, until);
+  if (severity === "ultra-slow") {
+    observedWebRtcUltraSlowUntil = Math.max(observedWebRtcUltraSlowUntil, until);
+  }
+}
+
+export function clearObservedSlowNetwork() {
+  observedSlowNetworkUntil = 0;
+  observedWebRtcSlowUntil = 0;
+  observedWebRtcUltraSlowUntil = 0;
+  observedHttpRttMs = 0;
+}
+
+export function getNetworkTier() {
+  const now = Date.now();
   try {
     const conn = typeof navigator !== "undefined" ? navigator.connection : null;
     if (conn) {
       const type = String(conn.effectiveType || "").toLowerCase();
-      if (type === "slow-2g" || type === "2g") return true;
-      if (conn.saveData === true) return true;
-      if (Number.isFinite(conn.rtt) && conn.rtt >= 500) return true;
-      if (Number.isFinite(conn.downlink) && conn.downlink > 0 && conn.downlink <= 0.4) return true;
+      if (type === "slow-2g") return "ultra-slow";
+      if (Number.isFinite(conn.downlink) && conn.downlink > 0 && conn.downlink <= 0.12) return "ultra-slow";
+      if (Number.isFinite(conn.rtt) && conn.rtt >= 1_000) return "ultra-slow";
+      if (type === "2g" || conn.saveData === true) return "slow";
+      if (Number.isFinite(conn.rtt) && conn.rtt >= 500) return "slow";
+      if (Number.isFinite(conn.downlink) && conn.downlink > 0 && conn.downlink <= 0.4) return "slow";
     }
   } catch {}
-  return Date.now() < observedSlowNetworkUntil;
+  if (now < observedWebRtcUltraSlowUntil) return "ultra-slow";
+  if (now < observedWebRtcSlowUntil || now < observedSlowNetworkUntil) return "slow";
+  return "normal";
+}
+
+export function isUltraSlowNetwork() {
+  return getNetworkTier() === "ultra-slow";
+}
+
+export function isSlowNetwork() {
+  return getNetworkTier() !== "normal";
 }
 
 function defaultTimeoutMs(method) {
