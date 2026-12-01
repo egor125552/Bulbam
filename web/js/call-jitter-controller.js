@@ -95,7 +95,7 @@ export function createJitterBufferController({ now = () => Date.now() } = {}) {
     }
     if (ineffectiveFlushes <= 1) return baseCooldown;
     if (ineffectiveFlushes >= 4) return 90_000;
-    return Math.min(60_000, baseCooldown * Math.pow(2, ineffectiveFlushes - 1));
+    return Math.min(60_000, baseCooldown * Math.pow(2, ineffectiveFlushes));
   }
 
   function onStatsSample({
