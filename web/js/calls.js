@@ -22,7 +22,7 @@ import {
   updateAudioProfileStatus
 } from "./audio-profiles.js";
 import { subscribeRealtime, reconnectRealtime, realtimeConnected } from "./shared-realtime.js";
-import { tuneOpusSdp, stripSdpCandidates } from "./call-sdp-tuning.js";
+import { tuneOpusSdp, stripSdpCandidates, parseRemoteOpusHints } from "./call-sdp-tuning.js";
 import { createIceCandidateBatcher } from "./call-signal-batcher.js";
 import { computeCallPollingIntervals } from "./call-polling-policy.js";
 import {
@@ -127,6 +127,9 @@ let silentMediaStallTicks = 0;
 let lastMediaStallRecoveryAt = 0;
 let lastTransportActivitySnapshot = null;
 let groupQualityMonitorTimer = null;
+let remotePeerOpusHints = null;
+let lastRelayActivityAt = 0;
+let recoveryWatchdogExtendedForRelay = false;
 
 function createFreshCallTelemetry() {
   return {
@@ -346,11 +349,13 @@ function onNetworkAvailable(reason) {
   });
 }
 
-const DISCONNECT_RECOVERY_GRACE_MS = 3_500;
-const SLOW_DISCONNECT_RECOVERY_GRACE_MS = 6_500;
-// Mobile ICE/TURN negotiation may take longer than 7 seconds after a radio handover.
-const RECOVERY_WATCHDOG_MS = 12_000;
-const SLOW_RECOVERY_WATCHDOG_MS = 24_000;
+const DISCONNECT_RECOVERY_GRACE_MS = 2_500;
+const SLOW_DISCONNECT_RECOVERY_GRACE_MS = 3_000;
+// Mobile ICE/TURN negotiation may take longer after a radio handover,
+// while still recovering quickly without dead 24s stalls.
+const RECOVERY_WATCHDOG_MS = 10_000;
+const SLOW_RECOVERY_WATCHDOG_MS = 18_000;
+const RELAY_IN_PROGRESS_WATCHDOG_GRACE_MS = 5_000;
 const QUALITY_SAMPLE_MS = 1_000;
 const FALLBACK_ICE_SERVERS = [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 const ICE_CANDIDATE_POOL_SIZE = 4;
@@ -372,16 +377,20 @@ const SLOW_INITIAL_CONNECTION_GRACE_MS = 10_000;
 const MISSING_RELAY_RECOVERY_MS = 2_500;
 const SLOW_MISSING_RELAY_RECOVERY_MS = 8_000;
 
+function isEitherPeerSlow() {
+  return isSlowNetwork() || Boolean(remotePeerOpusHints?.slowPeer);
+}
+
 function effectiveInitialWatchdogMs() {
-  return isSlowNetwork() ? SLOW_INITIAL_CONNECTION_WATCHDOG_MS : INITIAL_CONNECTION_WATCHDOG_MS;
+  return isEitherPeerSlow() ? SLOW_INITIAL_CONNECTION_WATCHDOG_MS : INITIAL_CONNECTION_WATCHDOG_MS;
 }
 
 function effectiveInitialGraceMs() {
-  return isSlowNetwork() ? SLOW_INITIAL_CONNECTION_GRACE_MS : INITIAL_CONNECTION_GRACE_MS;
+  return isEitherPeerSlow() ? SLOW_INITIAL_CONNECTION_GRACE_MS : INITIAL_CONNECTION_GRACE_MS;
 }
 
 function effectiveRecoveryWatchdogMs() {
-  return isSlowNetwork() ? SLOW_RECOVERY_WATCHDOG_MS : RECOVERY_WATCHDOG_MS;
+  return isEitherPeerSlow() ? SLOW_RECOVERY_WATCHDOG_MS : RECOVERY_WATCHDOG_MS;
 }
 
 function effectiveDisconnectGraceMs() {
@@ -392,8 +401,9 @@ function effectiveMissingRelayMs() {
   return isSlowNetwork() ? SLOW_MISSING_RELAY_RECOVERY_MS : MISSING_RELAY_RECOVERY_MS;
 }
 
-function effectiveRecoveryCooldownMs() {
-  return isSlowNetwork() ? 20_000 : 11_000;
+function effectiveRecoveryCooldownMs({ terminalFailure = false } = {}) {
+  if (terminalFailure) return isSlowNetwork() ? 4_500 : 3_500;
+  return isSlowNetwork() ? 14_000 : 9_000;
 }
 
 const initialConnectionWatchdog = createCallConnectionWatchdog((callId) => {
@@ -468,16 +478,19 @@ export function setupCalls() {
   window.addEventListener("bulbam:call-settings-changed", (event) => {
     const settings = event.detail?.settings ?? getCallSettings();
     const profileId = getSelectedAudioProfile().id;
-    const senders = [];
+    const senderEntries = [];
     const primarySender = peerConnection?.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
-    if (primarySender) senders.push(primarySender);
+    if (primarySender) senderEntries.push({ sender: primarySender, stateKey: peerConnection, remote: remotePeerOpusHints });
     for (const entry of groupPeers.values()) {
       const s = entry.pc?.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
-      if (s) senders.push(s);
+      if (s) senderEntries.push({ sender: s, stateKey: entry.pc, remote: null });
     }
-    for (const sender of senders) {
+    for (const { sender, stateKey, remote } of senderEntries) {
       void tuneAudioSender(sender, profileId, {
+        stateKey,
         preserveCurrent: true,
+        remoteSlowPeer: Boolean(remote?.slowPeer),
+        remoteMaxBitrate: remote?.maxAverageBitrate ?? null,
         enabled: settings.smartAutoBitrate
       });
     }
@@ -1840,16 +1853,48 @@ async function handleCallEvent(event) {
   }
 }
 
+function applyRemoteOpusHintsToPeer(pc, sdp) {
+  const hints = parseRemoteOpusHints(sdp);
+  remotePeerOpusHints = hints.slowPeer ? hints : null;
+  if (!hints.slowPeer || !pc) return;
+  if (currentCall?.status === "accepted" && !audioConnectedOnce && !isGroupCall(currentCall)) {
+    initialConnectionWatchdog.arm(currentCall.callId, effectiveInitialWatchdogMs());
+  }
+  const sender = pc.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
+  if (!sender) return;
+  void tuneAudioSender(sender, undefined, {
+    managedExternally: true,
+    stateKey: pc,
+    preserveCurrent: true,
+    respectRemoteCap: true,
+    slowNetwork: isSlowNetwork(),
+    ultraSlowNetwork: isUltraSlowNetwork(),
+    remoteSlowPeer: true,
+    remoteMaxBitrate: hints.maxAverageBitrate,
+    onBitrateChange: handleBitrateChangeEvent
+  }).catch(() => {});
+}
+
 async function applyLocalDescriptionWithOpusTuning(pc, description, { peerCount = 1 } = {}) {
   const profile = getSelectedAudioProfile();
-  const slowNetwork = isSlowNetwork();
-  const ultraSlowNetwork = isUltraSlowNetwork();
+  const remoteSlowPeer = Boolean(remotePeerOpusHints?.slowPeer);
+  const remoteUltraSlowPeer = Boolean(remotePeerOpusHints?.ultraSlowPeer);
+  const remoteMaxBitrate = remotePeerOpusHints?.maxAverageBitrate ?? null;
+  const slowNetwork = isSlowNetwork() || remoteSlowPeer;
+  const ultraSlowNetwork = isUltraSlowNetwork() || remoteUltraSlowPeer;
   const initialMaxBitrate = (slowNetwork || ultraSlowNetwork)
-    ? initialBitrateForNetwork(profile, null, { slowNetwork, ultraSlowNetwork, peerCount })
+    ? initialBitrateForNetwork(profile, null, {
+      slowNetwork: isSlowNetwork(),
+      ultraSlowNetwork: isUltraSlowNetwork(),
+      remoteSlowPeer,
+      remoteMaxBitrate,
+      peerCount
+    })
     : null;
   const tunedSdp = tuneOpusSdp(description.sdp, profile.id, {
     slowNetwork,
     ultraSlowNetwork,
+    ptime: remotePeerOpusHints?.ptimeMs ?? undefined,
     initialMaxBitrate
   });
   const tuned = tunedSdp !== description.sdp ? { type: description.type, sdp: tunedSdp } : description;
@@ -2255,6 +2300,7 @@ function bindPeerConnectionListeners(pc, discoveredCandidateTypes, profileSessio
     const candidateType = /\btyp (host|srflx|prflx|relay)\b/.exec(candidate.candidate)?.[1] ?? "неизвестно";
     if (candidateType === "relay") {
       relayCandidateSeen = true;
+      lastRelayActivityAt = Date.now();
       clearTimeout(missingRelayRecoveryTimer);
       missingRelayRecoveryTimer = null;
       callProfiler.mark("first_local_relay", profileSessionId);
@@ -2397,8 +2443,13 @@ async function attachLocalStreamToPeerConnection(pc, stream, profileSessionId = 
   if (sender) {
     void tuneAudioSender(sender, undefined, {
       managedExternally: true,
+      stateKey: pc,
+      preserveCurrent: Boolean(existingSender),
+      respectRemoteCap: Boolean(remotePeerOpusHints?.slowPeer),
       slowNetwork: isSlowNetwork(),
       ultraSlowNetwork: isUltraSlowNetwork(),
+      remoteSlowPeer: Boolean(remotePeerOpusHints?.slowPeer),
+      remoteMaxBitrate: remotePeerOpusHints?.maxAverageBitrate ?? null,
       onBitrateChange: handleBitrateChangeEvent
     }).catch(() => {});
   }
@@ -2473,8 +2524,11 @@ async function createPeerConnection({ iceServers: providedIceServers = null, ref
         // Do not block SDP offer/answer creation waiting for sender encoder tuning.
         void tuneAudioSender(sender, undefined, {
           managedExternally: true,
+          stateKey: pc,
           slowNetwork: isSlowNetwork(),
           ultraSlowNetwork: isUltraSlowNetwork(),
+          remoteSlowPeer: Boolean(remotePeerOpusHints?.slowPeer),
+          remoteMaxBitrate: remotePeerOpusHints?.maxAverageBitrate ?? null,
           onBitrateChange: handleBitrateChangeEvent
         }).catch(() => {});
       }
@@ -2574,11 +2628,12 @@ function handlePeerConnectionState(pc) {
     const recovered = networkRecoveryActive;
     clearAutomaticRecoveryTimers();
     recoveryAttempt = 0;
+    recoveryWatchdogExtendedForRelay = false;
     networkRecoveryActive = false;
     applyJitterBufferToPeer(pc, jitterController.onConnected({ recovered }));
     if (recovered) {
       const audioSender = pc.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
-      if (audioSender) markBitrateNetworkRecovered(audioSender);
+      if (audioSender) markBitrateNetworkRecovered(audioSender, pc);
     }
     startQualityMonitoring(pc);
     setCallStatus(remotePlaybackBlocked
@@ -2668,7 +2723,9 @@ async function recoverCallConnection({ hard, reason, force = false }) {
     logCallEvent("восстановление пропущено", "соединение уже активно");
     return;
   }
-  if (restartInFlight || !recoveryGate.admit(currentCall.callId, Date.now(), effectiveRecoveryCooldownMs())) {
+  const terminalFailure = reason === "ice-failed" || reason === "connection-failed";
+  const cooldownMs = effectiveRecoveryCooldownMs({ terminalFailure });
+  if (restartInFlight || !recoveryGate.admit(currentCall.callId, Date.now(), cooldownMs)) {
     logCallEvent("восстановление пропущено", "ожидаю текущую попытку");
     return;
   }
@@ -2677,6 +2734,7 @@ async function recoverCallConnection({ hard, reason, force = false }) {
   const targetCallId = currentCall.callId;
   clearTimeout(disconnectRecoveryTimer);
   disconnectRecoveryTimer = null;
+  recoveryWatchdogExtendedForRelay = false;
   networkRecoveryActive = true;
   // Always increment recoveryAttempt and escalate to full PeerConnection rebuild on attempt >= 2,
   // preventing infinite "попытка 1, обновление ice" loops when a dead ICE/TURN transport refuses soft restart.
@@ -2694,14 +2752,14 @@ async function recoverCallConnection({ hard, reason, force = false }) {
 
   try {
     if (currentCall.direction === "outgoing") {
-      // On slow Edge links, reuse fresh cached TURN credentials instead of stalling
-      // 2-12 seconds on GET /calls/ice before every recovery attempt.
+      // On full rebuild, always refresh TURN credentials (~250 ms) rather than risking
+      // 18+ seconds stuck on an expired/dead TURN allocation after a radio handover.
       const slow = isSlowNetwork();
-      const shouldRefreshIce = !hasFreshTurnCache() ||
+      const shouldRefreshIce = effectiveHard ||
+        !hasFreshTurnCache() ||
         force ||
         reason === "missing-turn-relay" ||
-        (!slow && (effectiveHard || reason === "initial-connection-timeout" || reason === "ice-failed" || reason === "connection-failed")) ||
-        (slow && effectiveHard && recoveryAttempt >= 3);
+        (!slow && (reason === "initial-connection-timeout" || terminalFailure));
       await restartOffer({ rebuild: effectiveHard, refreshIce: shouldRefreshIce, automatic: true, reason, force });
     } else {
       await sendSignal("resume", {
@@ -2718,9 +2776,12 @@ async function recoverCallConnection({ hard, reason, force = false }) {
   }
 }
 
-function armRecoveryWatchdog() {
+function armRecoveryWatchdog(overrideDelayMs = null) {
   clearTimeout(recoveryWatchdogTimer);
   const sessionGen = callSessionGeneration;
+  const delayMs = Number.isFinite(overrideDelayMs) && overrideDelayMs > 0
+    ? overrideDelayMs
+    : effectiveRecoveryWatchdogMs();
   recoveryWatchdogTimer = setTimeout(() => {
     recoveryWatchdogTimer = null;
     if (sessionGen !== callSessionGeneration) return;
@@ -2728,7 +2789,19 @@ function armRecoveryWatchdog() {
     if (isPeerConnected()) {
       clearAutomaticRecoveryTimers();
       recoveryAttempt = 0;
+      recoveryWatchdogExtendedForRelay = false;
       networkRecoveryActive = false;
+      return;
+    }
+    // If a fresh TURN relay candidate just arrived while WebRTC is actively checking/connecting,
+    // grant one short 5s grace extension instead of tearing down an almost-connected handover.
+    const relayJustArrived = lastRelayActivityAt > 0 && (Date.now() - lastRelayActivityAt) <= RELAY_IN_PROGRESS_WATCHDOG_GRACE_MS;
+    const activelyChecking = peerConnection &&
+      (peerConnection.iceConnectionState === "checking" || peerConnection.connectionState === "connecting");
+    if (!recoveryWatchdogExtendedForRelay && relayJustArrived && activelyChecking) {
+      recoveryWatchdogExtendedForRelay = true;
+      logCallEvent("ожидание подключения", "медленная сеть, жду ICE");
+      armRecoveryWatchdog(RELAY_IN_PROGRESS_WATCHDOG_GRACE_MS);
       return;
     }
     // Do not strand an active call in a manual retry loop. If the radio went
@@ -2754,7 +2827,7 @@ function armRecoveryWatchdog() {
     const shouldRebuild = isSlowNetwork() ? recoveryAttempt >= 2 : true;
     setCallStatus("Звук пока не вернулся. Проверяю новое соединение автоматически, звонок сохраняется…");
     void recoverCallConnection({ hard: shouldRebuild, reason: "recovery-watchdog" });
-  }, effectiveRecoveryWatchdogMs());
+  }, delayMs);
 }
 
 function hasTurnRelay() {
@@ -2833,6 +2906,7 @@ async function sampleGroupAudioQuality() {
       const stats = await pc.getStats();
       await stepAdaptiveBitrateWithStats(sender, profile, stats, {
         enabled: settings.smartAutoBitrate,
+        stateKey: pc,
         slowNetwork,
         ultraSlowNetwork,
         peerCount,
@@ -2852,8 +2926,12 @@ async function sampleInboundAudioQuality(pc) {
     if (audioSender) {
       await stepAdaptiveBitrateWithStats(audioSender, getSelectedAudioProfile(), stats, {
         enabled: settings.smartAutoBitrate,
+        stateKey: pc,
         slowNetwork: isSlowNetwork(),
         ultraSlowNetwork: isUltraSlowNetwork(),
+        remoteSlowPeer: Boolean(remotePeerOpusHints?.slowPeer),
+        remoteMaxBitrate: remotePeerOpusHints?.maxAverageBitrate ?? null,
+        ptimeMs: remotePeerOpusHints?.ptimeMs ?? undefined,
         onNetworkHealth: handleWebRtcNetworkHealth,
         onBitrateChange: handleBitrateChangeEvent
       });
@@ -2992,7 +3070,7 @@ async function sampleInboundAudioQuality(pc) {
     }
 
     if (peerConnection === pc && currentCall) {
-      const bitrateSnapshot = getAdaptiveBitrateSnapshot(audioSender);
+      const bitrateSnapshot = getAdaptiveBitrateSnapshot(audioSender, pc);
       const inboundQuiet = Boolean(lastInboundPacketAt > 0 && (Date.now() - lastInboundPacketAt) >= 3_000);
       const bufferDelay = actualBufferDelayMs ?? (inboundQuiet ? null : jitterController.lastActualBufferDelayMs);
       elements.callDiagnosticsText.textContent = describeCallDiagnostics(pc, stats, {
@@ -3074,6 +3152,13 @@ function flushRemoteAudioElementBuffer(pc, observedDelayMs = null) {
       : "сброс зависшей задержки"
   );
   if (receiver) applyJitterBufferTarget(receiver, 0);
+  // In Chromium (where jitterBufferTarget is supported), detaching and rebinding
+  // audioEl.srcObject does not reset NetEQ and only injects audible chops on EDGE.
+  // Keep NetEQ draining via jitterBufferTarget=0 unless delay is catastrophically hung.
+  const supportsTargetDrain = Boolean(receiver && ("jitterBufferTarget" in receiver));
+  if (supportsTargetDrain && isSlowNetwork() && Number.isFinite(observedDelayMs) && observedDelayMs < 1_400) {
+    return;
+  }
   const wasStopping = remoteAudioStopping;
   remoteAudioStopping = true;
   try {
@@ -3158,11 +3243,17 @@ function applyAudioProfileDuringCall() {
       const allSenders = [...new Set([primarySender, ...groupSenders].filter(Boolean))];
       for (const activeSender of allSenders) {
         trace("настройка кодировщика начало");
+        const activePc = activeSender === primarySender
+          ? pc
+          : [...groupPeers.values()].find((entry) => entry.pc?.getSenders?.().includes(activeSender))?.pc;
         try {
           await tuneAudioSender(activeSender, profile.id, {
             managedExternally: true,
+            stateKey: activePc ?? activeSender,
             slowNetwork: isSlowNetwork(),
             ultraSlowNetwork: isUltraSlowNetwork(),
+            remoteSlowPeer: activePc === pc ? Boolean(remotePeerOpusHints?.slowPeer) : false,
+            remoteMaxBitrate: activePc === pc ? (remotePeerOpusHints?.maxAverageBitrate ?? null) : null,
             peerCount: isGroupCall(currentCall) ? Math.max(1, groupPeers.size) : 1,
             preserveCurrent: true,
             onBitrateChange: handleBitrateChangeEvent
@@ -3325,7 +3416,7 @@ async function processSignal(signal) {
         const pendingCandidates = remoteCandidates;
         cleanupPeerConnection();
         remoteCandidates = pendingCandidates;
-        pc = await ensurePeerConnection({ refreshIce: !isSlowNetwork() || !hasFreshTurnCache() });
+        pc = await ensurePeerConnection({ refreshIce: true });
         if (sessionGen !== callSessionGeneration || currentCall?.callId !== processingCallId || pc !== peerConnection) return true;
       } else if (pc.signalingState !== "stable") {
         const pendingCandidates = remoteCandidates;
@@ -3335,6 +3426,7 @@ async function processSignal(signal) {
         if (sessionGen !== callSessionGeneration || currentCall?.callId !== processingCallId || pc !== peerConnection) return true;
       }
       remoteNegotiationId = incomingNegotiation;
+      applyRemoteOpusHintsToPeer(pc, signal.payload.sdp);
       await pc.setRemoteDescription({ type: signal.payload.type, sdp: signal.payload.sdp });
       callProfiler.mark("offer_remote_set", profileSessionId);
       logCallEvent("SDP предложение", "принято");
@@ -3377,6 +3469,7 @@ async function processSignal(signal) {
         processedSignalSequences.add(signal.sequence);
         return true;
       }
+      applyRemoteOpusHintsToPeer(pc, signal.payload.sdp);
       await pc.setRemoteDescription({ type: signal.payload.type, sdp: signal.payload.sdp });
       callProfiler.mark("answer_remote_set", profileSessionId);
       logCallEvent("SDP ответ", "получен");
@@ -3386,6 +3479,7 @@ async function processSignal(signal) {
     }
     if (signal.kind === "ice") {
       if (/\btyp relay\b/.test(signal.payload?.candidate ?? "")) {
+        lastRelayActivityAt = Date.now();
         callProfiler.mark("first_remote_relay", profileSessionId);
       }
       const generation = signal.payload?.negotiationId;
@@ -3723,8 +3817,11 @@ async function recoverLocalMicrophoneTrack() {
           await sender.replaceTrack(freshTrack);
           await tuneAudioSender(sender, undefined, {
             managedExternally: true,
+            stateKey: pc,
             slowNetwork: isSlowNetwork(),
             ultraSlowNetwork: isUltraSlowNetwork(),
+            remoteSlowPeer: pc === peerConnection ? Boolean(remotePeerOpusHints?.slowPeer) : false,
+            remoteMaxBitrate: pc === peerConnection ? (remotePeerOpusHints?.maxAverageBitrate ?? null) : null,
             peerCount: isGroupCall(currentCall) ? Math.max(1, groupPeers.size) : 1,
             preserveCurrent: true,
             onBitrateChange: handleBitrateChangeEvent
@@ -4227,7 +4324,8 @@ function removeGroupPeer(peerUserId) {
   clearTimeout(entry.disconnectTimer);
   clearTimeout(entry.recoveryWatchdog);
   entry.iceBatcher?.clear();
-  for (const sender of entry.pc?.getSenders?.() ?? []) stopAdaptiveBitrate(sender);
+  for (const sender of entry.pc?.getSenders?.() ?? []) stopAdaptiveBitrate(sender, entry.pc);
+  stopAdaptiveBitrate(null, entry.pc);
   remoteAudioStopping = true;
   try { entry.audioEl?.pause?.(); } catch {}
   if (entry.audioEl) {
@@ -4554,6 +4652,9 @@ function cleanupMedia() {
   silentMediaStallTicks = 0;
   lastMediaStallRecoveryAt = 0;
   lastTransportActivitySnapshot = null;
+  remotePeerOpusHints = null;
+  lastRelayActivityAt = 0;
+  recoveryWatchdogExtendedForRelay = false;
   setCallActivityFlag(false);
   abortCallRequests();
   initialConnectionWatchdog.disarm();
@@ -4608,7 +4709,8 @@ function cleanupPeerConnection() {
   jitterController.reset();
   if (peerConnection) {
     logCallEvent("WebRTC закрыт");
-    for (const sender of peerConnection.getSenders?.() ?? []) stopAdaptiveBitrate(sender);
+    for (const sender of peerConnection.getSenders?.() ?? []) stopAdaptiveBitrate(sender, peerConnection);
+    stopAdaptiveBitrate(null, peerConnection);
   }
   peerConnectionPromise = null;
   stopQualityMonitoring();
@@ -4652,6 +4754,9 @@ function resetCallRuntime() {
   lastInboundPacketAt = 0;
   lastTelemetryLoggedAt = 0;
   callTelemetrySummary = null;
+  remotePeerOpusHints = null;
+  lastRelayActivityAt = 0;
+  recoveryWatchdogExtendedForRelay = false;
   setCallActivityFlag(false);
   abortCallRequests();
   initialConnectionWatchdog.disarm();

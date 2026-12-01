@@ -102,6 +102,67 @@ export function tuneOpusSdp(sdp, profileId = "normal", options = {}) {
   return updated.join(lineEnding);
 }
 
+// Inspects an incoming remote SDP offer/answer to detect when the remote peer is
+// on a slow/EDGE/2G link (high ptime >= 40ms or low Opus maxaveragebitrate <= 24 kbps).
+// Lets a fast Wi-Fi/4G peer avoid flooding the remote peer's narrow EDGE downlink
+// with 64-192 kbps from packet #1, while leaving normal Wi-Fi/4G calls 100% untouched.
+export function parseRemoteOpusHints(sdp) {
+  const empty = { slowPeer: false, ultraSlowPeer: false, ptimeMs: null, maxAverageBitrate: null };
+  if (typeof sdp !== "string" || !sdp.trim()) return empty;
+
+  const lines = sdp.split(/\r?\n/);
+  const audioStart = lines.findIndex((line) => /^m=audio\b/i.test(line.trim()));
+  if (audioStart === -1) return empty;
+  let audioEnd = lines.length;
+  for (let i = audioStart + 1; i < lines.length; i += 1) {
+    if (/^m=/i.test(lines[i].trim())) {
+      audioEnd = i;
+      break;
+    }
+  }
+
+  const opusPayloadTypes = new Set();
+  let ptimeMs = null;
+  for (let i = audioStart + 1; i < audioEnd; i += 1) {
+    const trimmed = lines[i].trim();
+    const rtpmap = /^a=rtpmap:(\d+)\s+opus\/48000(?:\/2)?$/i.exec(trimmed);
+    if (rtpmap) opusPayloadTypes.add(rtpmap[1]);
+    const ptimeMatch = /^a=ptime:(\d+)$/i.exec(trimmed);
+    if (ptimeMatch) {
+      const parsed = Number(ptimeMatch[1]);
+      if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 120) ptimeMs = parsed;
+    }
+  }
+
+  let maxAverageBitrate = null;
+  if (opusPayloadTypes.size) {
+    for (let i = audioStart + 1; i < audioEnd; i += 1) {
+      const trimmed = lines[i].trim();
+      const fmtp = /^a=fmtp:(\d+)\s+(.*)$/i.exec(trimmed);
+      if (!fmtp || !opusPayloadTypes.has(fmtp[1])) continue;
+      const params = parseFmtpParams(fmtp[2]);
+      const rawMaxAvg = Number(params.get("maxaveragebitrate"));
+      if (Number.isFinite(rawMaxAvg) && rawMaxAvg >= 6_000 && rawMaxAvg <= 510_000) {
+        maxAverageBitrate = maxAverageBitrate === null
+          ? Math.round(rawMaxAvg)
+          : Math.min(maxAverageBitrate, Math.round(rawMaxAvg));
+      }
+    }
+  }
+
+  const ultraSlowPeer = Boolean(
+    (ptimeMs !== null && ptimeMs >= 60) ||
+    (maxAverageBitrate !== null && maxAverageBitrate <= 12_000)
+  );
+  const slowPeer = Boolean(
+    ultraSlowPeer ||
+    (ptimeMs !== null && ptimeMs >= 40) ||
+    (maxAverageBitrate !== null && maxAverageBitrate <= 24_000)
+  );
+
+  return { slowPeer, ultraSlowPeer, ptimeMs, maxAverageBitrate };
+}
+
 // Estimates real on-the-wire audio bitrate (Opus payload + IP/UDP/SRTP/TURN headers)
 // to verify packetization gains on 2G/GPRS/EDGE networks.
 export function estimateAudioWireBitrateBps({
