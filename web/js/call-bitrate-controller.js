@@ -33,10 +33,13 @@ const DEGRADED_RTT = 0.25;
 const GOOD_RTT = 0.18;
 
 // Delay-based congestion control (relative to baseline RTT, so steady TURN links
-// at 200-300 ms RTT aren't misclassified as congested, while true bufferbloat is).
-const SEVERE_RTT_INFLATION = 0.26;
-const DEGRADED_RTT_INFLATION = 0.12;
+// at 200-300 ms RTT aren't misclassified as congested, while zero-loss bufferbloat
+// on 66 kbps / EDGE shapers is caught early BEFORE queues explode and drop STUN).
+const SEVERE_RTT_INFLATION = 0.22;
+const DEGRADED_RTT_INFLATION = 0.09;
 const GOOD_RTT_INFLATION = 0.06;
+const BUFFERBLOAT_DRAIN_RTT = 1.0;
+const BUFFERBLOAT_DRAIN_INFLATION = 0.45;
 const EXTREME_ABSOLUTE_RTT = 0.72;
 const CRITICAL_ABSOLUTE_RTT = 1.2;
 const HIGH_ABSOLUTE_RTT = 0.48;
@@ -148,11 +151,14 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
   const deltaLoss = finiteNumber(sample?.deltaLossRate);
   const inboundLoss = finiteNumber(sample?.inboundLossRate);
   // Prefer direct remote receiver feedback, fall back to computed delta loss,
-  // and finally local inbound loss (vital on Safari/WebKit where remote-inbound-rtp
-  // frequently omits fractionLost!).
-  const effectiveLoss = remoteLoss !== null
+  // and incorporate severe local inbound loss (>= 8%) even when remote RTCP RR
+  // is delayed or stuck at 0% on a saturated symmetric link (e.g. 66 kbps / EDGE).
+  const outboundLoss = remoteLoss !== null
     ? Math.max(remoteLoss, deltaLoss ?? 0)
-    : (deltaLoss !== null ? deltaLoss : inboundLoss);
+    : deltaLoss;
+  const effectiveLoss = outboundLoss !== null
+    ? (inboundLoss !== null && inboundLoss >= SEVERE_LOSS ? Math.max(outboundLoss, inboundLoss) : outboundLoss)
+    : inboundLoss;
 
   const rawRtt = finiteNumber(sample?.roundTripTime);
   // Ignore stale cached STUN/RTCP RTT samples that did not receive a fresh measurement
@@ -170,6 +176,16 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
     (effectiveLoss !== null && effectiveLoss >= EXTREME_LOSS) ||
     (rtt !== null && rtt >= CRITICAL_ABSOLUTE_RTT)
   );
+  // Zero-loss deep-buffer shapers (e.g. symmetric 66 kbps or cellular base stations)
+  // queue packets instead of dropping them: RTT shoots past 1000 ms while loss stays 0%.
+  // Flagging bufferbloatDrain lets the bitrate controller drop straight to a safe drain
+  // rate (<= 16-20 kbps) in 1 tick so queues empty before STUN consent fails.
+  const severeBufferbloat = Boolean(rtt !== null && rtt >= 2.8);
+  const bufferbloatDrain = Boolean(
+    severeBufferbloat ||
+    (rtt !== null && rtt >= BUFFERBLOAT_DRAIN_RTT) ||
+    (rttInflation !== null && rttInflation >= BUFFERBLOAT_DRAIN_INFLATION)
+  );
 
   if (
     (effectiveLoss !== null && effectiveLoss >= SEVERE_LOSS) ||
@@ -184,7 +200,7 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
         : jitter !== null && jitter >= SEVERE_JITTER_SEC
           ? `джиттер ${Math.round(jitter * 1000)} мс`
           : `высокий RTT ${Math.round(rtt * 1000)} мс`;
-    return { level: "severe", reason, effectiveLoss, rttInflation, extreme };
+    return { level: "severe", reason, effectiveLoss, rttInflation, extreme, bufferbloatDrain, severeBufferbloat };
   }
 
   if (
@@ -270,20 +286,37 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
     next.badSamples = 0;
     next.goodSamples = 0;
     next.postRecovery = false;
+    next.severeStreak = (next.severeStreak || 0) + 1;
+    next.hadCongestion = true;
     // Drop fast (0.45x on extreme Edge loss/RTT, 0.55x on severe for named profiles,
-    // 0.6x for generic unnamed profiles) so congestion clears in 1–3 seconds down to 6–8 kbps.
+    // 0.6x for generic unnamed profiles). On extreme zero-loss bufferbloat (RTT >= 2.5s
+    // or sustained >= 2 severe ticks with RTT >= 1s / +450ms), immediately drain to
+    // 16-20 kbps so a 192 kbps music stream never overflows a 66 kbps pipe until ICE dies,
+    // while a single stray Wi-Fi RTT spike only steps down gently once!
     const factor = classification?.extreme
       ? 0.45
       : (next.hasNamedProfile ? 0.55 : 0.6);
-    const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor, next.floorBitrate), next);
+    let reduced = clampBitrate(roundBitrate(next.currentBitrate * factor, next.floorBitrate), next);
+    const shouldEmergencyDrain = Boolean(
+      next.hasNamedProfile &&
+      reduced > 20_000 &&
+      (classification?.severeBufferbloat || (classification?.bufferbloatDrain && next.severeStreak >= 2))
+    );
+    if (shouldEmergencyDrain) {
+      const drainTarget = classification?.extreme ? 16_000 : 20_000;
+      reduced = clampBitrate(Math.min(reduced, drainTarget), next);
+    }
     next.currentBitrate = bweCap !== null ? Math.min(reduced, bweCap) : reduced;
     next.mode = "снижение";
     return next;
   }
 
+  next.severeStreak = 0;
+
   if (level === "degraded") {
     next.goodSamples = 0;
     next.postRecovery = false;
+    next.hadCongestion = true;
     next.badSamples += 1;
     const factor = next.badSamples >= 2 ? 0.72 : 0.8;
     const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor, next.floorBitrate), next);
@@ -309,11 +342,17 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
     if (next.goodSamples >= requiredSamples) {
       next.goodSamples = 0;
       const slowRamp = Boolean(slowNetwork || ultraSlowNetwork || state.remoteSlowPeer);
+      // On music (192 kbps) / studio (128 kbps) after hitting congestion on a narrow link
+      // (e.g. 66 kbps), climb in controlled +6/+8 kbps steps below 48 kbps instead of
+      // slamming +20 kbps into a 66 kbps ceiling and triggering another bufferbloat spike.
+      const cautiousPostCongestion = Boolean(next.hadCongestion && next.hasNamedProfile && next.currentBitrate < 48_000);
       const step = slowRamp
         ? (ultraSlowNetwork && next.currentBitrate < 16_000 ? 2_000 : 4_000)
-        : (next.postRecovery && !next.hasNamedProfile
-          ? Math.max(7_000, Math.round((next.maxBitrate * 0.11) / 1_000) * 1_000)
-          : Math.max(4_000, roundStep(next.maxBitrate * 0.1)));
+        : (cautiousPostCongestion
+          ? 6_000
+          : (next.postRecovery && !next.hasNamedProfile
+            ? Math.max(7_000, Math.round((next.maxBitrate * 0.11) / 1_000) * 1_000)
+            : Math.max(4_000, roundStep(next.maxBitrate * 0.1))));
       const candidate = clampBitrate(next.currentBitrate + step, next);
       // Escape the audio-only GCC BWE death spiral: when throttled to 6-24 kbps, WebRTC
       // stops probing higher bandwidth so availableOutgoingBitrate stays stuck near the
@@ -362,6 +401,7 @@ export async function configureAdaptiveBitrate(sender, profile, options = {}) {
     : baseBounds.maxBitrate;
   const bounds = { floorBitrate: baseBounds.floorBitrate, maxBitrate: effectiveMaxBitrate };
   const existing = senderStates.get(key) ?? (key !== sender ? senderStates.get(sender) : null);
+  const initialCeiling = finiteNumber(options.initialCeilingBps);
   const networkInitial = initialBitrateForNetwork(profile, options.connection ?? null, {
     slowNetwork,
     ultraSlowNetwork,
@@ -369,12 +409,15 @@ export async function configureAdaptiveBitrate(sender, profile, options = {}) {
     remoteMaxBitrate,
     peerCount
   });
+  const cappedNetworkInitial = (initialCeiling !== null && initialCeiling >= bounds.floorBitrate)
+    ? clampBitrate(Math.min(networkInitial, roundBitrate(initialCeiling, bounds.floorBitrate)), bounds)
+    : networkInitial;
   const initialBitrate = enabled
     ? (options.preserveCurrent && existing
       ? (options.respectRemoteCap && remoteSlowPeer
-        ? clampBitrate(Math.min(existing.currentBitrate, networkInitial), bounds)
+        ? clampBitrate(Math.min(existing.currentBitrate, cappedNetworkInitial), bounds)
         : clampBitrate(existing.currentBitrate, bounds))
-      : networkInitial)
+      : cappedNetworkInitial)
     : baseBounds.maxBitrate;
 
   const state = {
@@ -385,6 +428,7 @@ export async function configureAdaptiveBitrate(sender, profile, options = {}) {
     remoteSlowPeer,
     remoteMaxBitrate,
     remoteFastUnlockStreak: 0,
+    hadCongestion: Boolean(existing?.hadCongestion || (initialCeiling !== null && initialCeiling < baseBounds.maxBitrate)),
     currentBitrate: initialBitrate,
     appliedBitrate: existing?.appliedBitrate ?? null,
     badSamples: existing?.badSamples ?? 0,
@@ -593,23 +637,27 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   const classification = classifySmartSenderNetwork(sample, state.baselineRtt);
   const rttMs = rtt !== null ? Math.round(rtt * 1000) : null;
   const bweKbps = sample.availableOutgoingBitrate !== null ? Math.round(sample.availableOutgoingBitrate / 1000) : null;
-  // If the remote peer initially signaled EDGE/slow SDP but later moved to Wi-Fi/4G
-  // mid-call, unlock full profile bitrate cleanly after 6 consecutive spotless low-RTT samples.
+  // If the remote peer initially signaled EDGE/slow SDP but the live link is actually
+  // responsive (e.g. 66 kbps zero-loss with RTT 70-180 ms, or remote moved onto Wi-Fi),
+  // unlock the tight 12-20 kbps SDP cap after 4 clean low-RTT samples so gentle +4/+6 kbps
+  // probing can settle at the true sweet spot (20-26 kbps on 66k, or 128/192 kbps on Wi-Fi).
   if (state.remoteSlowPeer) {
-    const cleanFastRemote = Boolean(
+    const cleanResponsiveLink = Boolean(
       !sample.rttStale &&
-      classification.level === "good" &&
+      classification.level !== "severe" &&
+      classification.level !== "degraded" &&
       rttMs !== null && rttMs <= 240 &&
       (classification.effectiveLoss === null || classification.effectiveLoss <= GOOD_LOSS)
     );
-    if (cleanFastRemote) {
+    if (cleanResponsiveLink) {
       state.remoteFastUnlockStreak = (state.remoteFastUnlockStreak || 0) + 1;
-      if (state.remoteFastUnlockStreak >= 6) {
+      if (state.remoteFastUnlockStreak >= 4) {
         state.remoteSlowPeer = false;
         state.remoteFastUnlockStreak = 0;
+        state.hadCongestion = true;
         state.maxBitrate = baseBounds.maxBitrate;
       }
-    } else {
+    } else if (classification.level === "severe" || classification.level === "degraded") {
       state.remoteFastUnlockStreak = 0;
     }
   }
@@ -678,7 +726,9 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   });
   state.badSamples = next.badSamples;
   state.goodSamples = next.goodSamples;
+  state.severeStreak = next.severeStreak || 0;
   state.postRecovery = next.postRecovery;
+  state.hadCongestion = Boolean(next.hadCongestion);
   state.mode = next.mode;
   state.lastReason = classification.reason;
 

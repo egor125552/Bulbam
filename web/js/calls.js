@@ -130,6 +130,10 @@ let groupQualityMonitorTimer = null;
 let remotePeerOpusHints = null;
 let lastRelayActivityAt = 0;
 let recoveryWatchdogExtendedForRelay = false;
+let negotiationAbortController = null;
+let callLastCongestedBitrateBps = null;
+let lastStatePollAt = 0;
+let lastOfferSentAt = 0;
 
 function createFreshCallTelemetry() {
   return {
@@ -163,6 +167,11 @@ function handleBitrateChangeEvent(evt) {
     callTelemetrySummary.minBitrate = Math.min(callTelemetrySummary.minBitrate, evt.nextBitrate);
     callTelemetrySummary.maxBitrate = Math.max(callTelemetrySummary.maxBitrate, evt.nextBitrate);
     if (!evt.initial) callTelemetrySummary.bitrateChanges += 1;
+  }
+  if (!evt.initial && Number.isFinite(evt.nextBitrate) && Number.isFinite(evt.previousBitrate) && evt.nextBitrate < evt.previousBitrate) {
+    // Remember congested rate across mid-call PeerConnection rebuilds so a fast peer
+    // never blasts 192 kbps back into a 66 kbps link right after experiencing bufferbloat.
+    callLastCongestedBitrateBps = Math.max(16_000, Math.round(evt.nextBitrate));
   }
   if (!evt.applied && evt.errorName) {
     logCallEvent("автобитрейт ошибка", `${nextKbps} кбит/с, ${evt.errorName}`);
@@ -240,7 +249,23 @@ function ensureCallAbortSignal() {
   return callAbortController.signal;
 }
 
+function ensureNegotiationAbortSignal() {
+  if (typeof AbortController === "undefined") return ensureCallAbortSignal();
+  if (!negotiationAbortController || negotiationAbortController.signal.aborted) {
+    negotiationAbortController = new AbortController();
+  }
+  return negotiationAbortController.signal;
+}
+
+function abortNegotiationRequests() {
+  if (negotiationAbortController) {
+    try { negotiationAbortController.abort(); } catch {}
+    negotiationAbortController = null;
+  }
+}
+
 function abortCallRequests() {
+  abortNegotiationRequests();
   if (callAbortController) {
     try { callAbortController.abort(); } catch {}
     callAbortController = null;
@@ -253,9 +278,9 @@ function isRelayCandidateSignal(item) {
 }
 
 function shouldDelaySlowLocalCandidate(item) {
-  if (!isSlowNetwork()) return false;
-  // On slow 2G/EDGE links, coalesce host & srflx into one compact HTTP POST
-  // until TURN relay arrives (which flushes immediately via isUrgent) or the 220 ms window ends.
+  if (!isEitherPeerSlow()) return false;
+  // When either peer is on a slow/EDGE/66k link, coalesce host & srflx into one
+  // compact HTTP POST until TURN relay arrives or the batcher window closes.
   return !isRelayCandidateSignal(item);
 }
 
@@ -273,6 +298,7 @@ function handleWebRtcNetworkHealth(health) {
   const wasSlow = isSlowNetwork();
   if (health.severity === "healthy") {
     clearObservedWebRtcSlowNetwork();
+    callLastCongestedBitrateBps = null;
   } else {
     reportSlowNetworkSignal({ severity: health.severity });
   }
@@ -281,10 +307,10 @@ function handleWebRtcNetworkHealth(health) {
   }
 }
 
-function hasFreshTurnCache() {
+function hasFreshTurnCache(maxAgeMs = 480_000) {
   return Boolean(
     lastIceServers &&
-    (Date.now() - iceServersFetchedAt) < 480_000 &&
+    (Date.now() - iceServersFetchedAt) < maxAgeMs &&
     turnAvailable(lastIceServers)
   );
 }
@@ -353,7 +379,7 @@ const DISCONNECT_RECOVERY_GRACE_MS = 2_500;
 const SLOW_DISCONNECT_RECOVERY_GRACE_MS = 3_000;
 // Mobile ICE/TURN negotiation may take longer after a radio handover,
 // while still recovering quickly without dead 24s stalls.
-const RECOVERY_WATCHDOG_MS = 10_000;
+const RECOVERY_WATCHDOG_MS = 12_000;
 const SLOW_RECOVERY_WATCHDOG_MS = 18_000;
 const RELAY_IN_PROGRESS_WATCHDOG_GRACE_MS = 5_000;
 const QUALITY_SAMPLE_MS = 1_000;
@@ -362,11 +388,12 @@ const ICE_CANDIDATE_POOL_SIZE = 4;
 const ICE_CACHE_TTL_MS = 600_000;
 const iceBatcher = createIceCandidateBatcher({
   flush: flushIceCandidateBatch,
-  windowMs: () => (isSlowNetwork() ? 220 : 40),
-  maxBatch: 8,
+  windowMs: () => (isEitherPeerSlow() ? 240 : 120),
+  maxBatch: 16,
   immediateFirst: true,
   shouldDelayFirst: shouldDelaySlowLocalCandidate,
   isUrgent: isRelayCandidateSignal,
+  urgentOncePerEpoch: true,
   prioritize: iceCandidatePriority
 });
 const recoveryGate = createRecoveryGate();
@@ -378,7 +405,7 @@ const MISSING_RELAY_RECOVERY_MS = 2_500;
 const SLOW_MISSING_RELAY_RECOVERY_MS = 8_000;
 
 function isEitherPeerSlow() {
-  return isSlowNetwork() || Boolean(remotePeerOpusHints?.slowPeer);
+  return isSlowNetwork() || Boolean(remotePeerOpusHints?.slowPeer) || callLastCongestedBitrateBps !== null;
 }
 
 function effectiveInitialWatchdogMs() {
@@ -390,7 +417,12 @@ function effectiveInitialGraceMs() {
 }
 
 function effectiveRecoveryWatchdogMs() {
-  return isEitherPeerSlow() ? SLOW_RECOVERY_WATCHDOG_MS : RECOVERY_WATCHDOG_MS;
+  // Give progressive breathing room across retries so a congested 66 kbps peer
+  // has time to deliver its SDP answer + TURN relay instead of getting torn down
+  // in an endless 10-second rebuild storm.
+  if (recoveryAttempt >= 3) return 24_000;
+  if (recoveryAttempt >= 2) return SLOW_RECOVERY_WATCHDOG_MS;
+  return isEitherPeerSlow() ? 16_000 : RECOVERY_WATCHDOG_MS;
 }
 
 function effectiveDisconnectGraceMs() {
@@ -624,8 +656,10 @@ export function setupCalls() {
     clearCallNotifications(currentCall?.callId || "");
     if (account && !realtimeConnected()) reconnectRealtime({ resetBackoff: true });
     // A backgrounded iPhone may miss the remote hang-up WebSocket event.
-    // Reconcile server state as soon as the app is visible again.
-    if (currentCall) void pollCallState();
+    // Reconcile server state when returning, but avoid burning 66 kbps uplink on
+    // desktop Alt+Tab when WebSocket + media are already live and recently polled.
+    const skipRedundantPoll = isPeerConnected() && realtimeConnected() && (Date.now() - lastStatePollAt) < 10_000;
+    if (currentCall && !skipRedundantPoll) void pollCallState();
     onNetworkAvailable("page-returned");
   });
 
@@ -1877,24 +1911,23 @@ function applyRemoteOpusHintsToPeer(pc, sdp) {
 
 async function applyLocalDescriptionWithOpusTuning(pc, description, { peerCount = 1 } = {}) {
   const profile = getSelectedAudioProfile();
+  const localSlow = isSlowNetwork();
+  const localUltraSlow = isUltraSlowNetwork();
   const remoteSlowPeer = Boolean(remotePeerOpusHints?.slowPeer);
-  const remoteUltraSlowPeer = Boolean(remotePeerOpusHints?.ultraSlowPeer);
-  const remoteMaxBitrate = remotePeerOpusHints?.maxAverageBitrate ?? null;
-  const slowNetwork = isSlowNetwork() || remoteSlowPeer;
-  const ultraSlowNetwork = isUltraSlowNetwork() || remoteUltraSlowPeer;
-  const initialMaxBitrate = (slowNetwork || ultraSlowNetwork)
+  // Only advertise a tight maxaveragebitrate in OUR SDP when WE are on a slow link.
+  // Never echo a remote peer's low maxaveragebitrate back into our SDP (which creates
+  // a mutual 12 kbps echo-chamber); we already cap our own encoder via setParameters()!
+  const initialMaxBitrate = (localSlow || localUltraSlow)
     ? initialBitrateForNetwork(profile, null, {
-      slowNetwork: isSlowNetwork(),
-      ultraSlowNetwork: isUltraSlowNetwork(),
-      remoteSlowPeer,
-      remoteMaxBitrate,
+      slowNetwork: localSlow,
+      ultraSlowNetwork: localUltraSlow,
       peerCount
     })
     : null;
   const tunedSdp = tuneOpusSdp(description.sdp, profile.id, {
-    slowNetwork,
-    ultraSlowNetwork,
-    ptime: remotePeerOpusHints?.ptimeMs ?? undefined,
+    slowNetwork: localSlow,
+    ultraSlowNetwork: localUltraSlow,
+    ptime: (!localSlow && remoteSlowPeer && remotePeerOpusHints?.ptimeMs) ? remotePeerOpusHints.ptimeMs : undefined,
     initialMaxBitrate
   });
   const tuned = tunedSdp !== description.sdp ? { type: description.type, sdp: tunedSdp } : description;
@@ -1978,21 +2011,31 @@ async function restartOffer({ rebuild = false, refreshIce = true, automatic = fa
     }
 
     localNegotiationId = crypto.randomUUID();
+    abortNegotiationRequests();
+    iceBatcher.clear();
     const rawOffer = await pc.createOffer({ iceRestart: true });
     if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId || peerConnection !== pc) {
       return false;
     }
-    const offer = await applyLocalDescriptionWithOpusTuning(pc, rawOffer);
-    if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId || peerConnection !== pc) {
-      return false;
+    const pauseIceForOffer = isEitherPeerSlow();
+    if (pauseIceForOffer) iceBatcher.setPaused(true);
+    let offer;
+    try {
+      offer = await applyLocalDescriptionWithOpusTuning(pc, rawOffer);
+      if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId || peerConnection !== pc) {
+        return false;
+      }
+      offerStarted = true;
+      lastOfferSentAt = Date.now();
+      await sendSignal("offer", {
+        type: offer.type,
+        sdp: offer.sdp,
+        recoveryMode: rebuild ? "rebuild" : "ice-restart",
+        negotiationId: localNegotiationId
+      });
+    } finally {
+      if (pauseIceForOffer) iceBatcher.setPaused(false);
     }
-    offerStarted = true;
-    await sendSignal("offer", {
-      type: offer.type,
-      sdp: offer.sdp,
-      recoveryMode: rebuild ? "rebuild" : "ice-restart",
-      negotiationId: localNegotiationId
-    });
     if (sessionGen !== callSessionGeneration || currentCall?.callId !== targetCallId) return false;
     setCallStatus(rebuild
       ? "Перестраиваю аудиосоединение через свежий сетевой маршрут…"
@@ -2450,6 +2493,7 @@ async function attachLocalStreamToPeerConnection(pc, stream, profileSessionId = 
       ultraSlowNetwork: isUltraSlowNetwork(),
       remoteSlowPeer: Boolean(remotePeerOpusHints?.slowPeer),
       remoteMaxBitrate: remotePeerOpusHints?.maxAverageBitrate ?? null,
+      initialCeilingBps: callLastCongestedBitrateBps,
       onBitrateChange: handleBitrateChangeEvent
     }).catch(() => {});
   }
@@ -2529,6 +2573,7 @@ async function createPeerConnection({ iceServers: providedIceServers = null, ref
           ultraSlowNetwork: isUltraSlowNetwork(),
           remoteSlowPeer: Boolean(remotePeerOpusHints?.slowPeer),
           remoteMaxBitrate: remotePeerOpusHints?.maxAverageBitrate ?? null,
+          initialCeilingBps: callLastCongestedBitrateBps,
           onBitrateChange: handleBitrateChangeEvent
         }).catch(() => {});
       }
@@ -2752,13 +2797,13 @@ async function recoverCallConnection({ hard, reason, force = false }) {
 
   try {
     if (currentCall.direction === "outgoing") {
-      // On full rebuild, always refresh TURN credentials (~250 ms) rather than risking
-      // 18+ seconds stuck on an expired/dead TURN allocation after a radio handover.
+      // Refresh TURN on rebuild when fast, or when slow and cache is older than 2 min / attempt >= 3,
+      // avoiding wasted 2.7s GET /calls/ice stalls on 66 kbps when TURN creds were just fetched.
       const slow = isSlowNetwork();
-      const shouldRefreshIce = effectiveHard ||
-        !hasFreshTurnCache() ||
+      const shouldRefreshIce = !hasFreshTurnCache(effectiveHard ? 120_000 : 480_000) ||
         force ||
         reason === "missing-turn-relay" ||
+        (effectiveHard && (!slow || recoveryAttempt >= 3)) ||
         (!slow && (reason === "initial-connection-timeout" || terminalFailure));
       await restartOffer({ rebuild: effectiveHard, refreshIce: shouldRefreshIce, automatic: true, reason, force });
     } else {
@@ -3284,7 +3329,7 @@ async function sendSignal(kind, payload, { targetUserId = null } = {}) {
   const path = callPath("/signals");
   const retries = kind === "ice" ? 1 : 2;
   const body = targetUserId ? { kind, payload, targetUserId } : { kind, payload };
-  const signal = ensureCallAbortSignal();
+  const signal = kind === "resume" ? ensureCallAbortSignal() : ensureNegotiationAbortSignal();
   try {
     const result = await api(path, {
       method: "POST",
@@ -3297,7 +3342,7 @@ async function sendSignal(kind, payload, { targetUserId = null } = {}) {
     if (result.signal?.sequence) processedSignalSequences.add(result.signal.sequence);
     if (kind !== "ice") logCallEvent("сигнал отправлен", kind);
   } catch (error) {
-    if (currentCall?.callId !== sendingCallId && error?.name === "AbortError") return;
+    if (error?.name === "AbortError") return;
     if (currentCall?.callId === sendingCallId)
       logCallEvent("сигнал ошибка", `${kind}, ${String(error?.name || "network")}`);
     throw error;
@@ -3325,7 +3370,7 @@ async function flushIceCandidateBatch(signals) {
       method: "POST",
       retries: 1,
       timeoutMs: isSlowNetwork() ? 12_000 : 8_000,
-      signal: ensureCallAbortSignal(),
+      signal: ensureNegotiationAbortSignal(),
       body: JSON.stringify({ signals })
     });
     if (markedFlush) callProfiler.mark("first_ice_flush_done", profileSessionId);
@@ -3381,8 +3426,17 @@ async function processSignal(signal) {
         const isStaleDuringHealthyCall = isPeerConnected() && !isManualClientReconnect && !isPeerMediaStall && (
           healthyAudio || !(hard && createdAt > lastConnectedAt + 5_000)
         );
-        if (isStaleDuringHealthyCall) {
-          logCallEvent("восстановление пропущено", healthyAudio ? "аудиопоток активен" : "соединение уже активно");
+        const alreadyNegotiatingFreshOffer = Boolean(
+          networkRecoveryActive &&
+          !isManualClientReconnect &&
+          !isPeerMediaStall &&
+          peerConnection &&
+          (peerConnection.iceConnectionState === "checking" || peerConnection.connectionState === "connecting") &&
+          lastOfferSentAt > 0 &&
+          (Date.now() - lastOfferSentAt) < 15_000
+        );
+        if (isStaleDuringHealthyCall || alreadyNegotiatingFreshOffer) {
+          logCallEvent("восстановление пропущено", alreadyNegotiatingFreshOffer ? "ожидаю текущую попытку" : (healthyAudio ? "аудиопоток активен" : "соединение уже активно"));
         } else {
           await recoverCallConnection({
             hard: isSlowNetwork() && !isManualClientReconnect && !hard ? false : hard,
@@ -3416,7 +3470,7 @@ async function processSignal(signal) {
         const pendingCandidates = remoteCandidates;
         cleanupPeerConnection();
         remoteCandidates = pendingCandidates;
-        pc = await ensurePeerConnection({ refreshIce: true });
+        pc = await ensurePeerConnection({ refreshIce: !isSlowNetwork() || !hasFreshTurnCache(120_000) });
         if (sessionGen !== callSessionGeneration || currentCall?.callId !== processingCallId || pc !== peerConnection) return true;
       } else if (pc.signalingState !== "stable") {
         const pendingCandidates = remoteCandidates;
@@ -3426,6 +3480,8 @@ async function processSignal(signal) {
         if (sessionGen !== callSessionGeneration || currentCall?.callId !== processingCallId || pc !== peerConnection) return true;
       }
       remoteNegotiationId = incomingNegotiation;
+      abortNegotiationRequests();
+      iceBatcher.clear();
       applyRemoteOpusHintsToPeer(pc, signal.payload.sdp);
       await pc.setRemoteDescription({ type: signal.payload.type, sdp: signal.payload.sdp });
       callProfiler.mark("offer_remote_set", profileSessionId);
@@ -3437,22 +3493,29 @@ async function processSignal(signal) {
         await attachLocalStreamToPeerConnection(pc, localStream, profileSessionId);
       }
       callProfiler.mark("answer_create_start", profileSessionId);
-      const rawAnswer = await pc.createAnswer();
-      const answer = await applyLocalDescriptionWithOpusTuning(pc, rawAnswer);
-      callProfiler.mark("answer_local_set", profileSessionId);
-      callProfiler.mark("answer_send_start", profileSessionId);
-      // Do not stall SDP answer upload behind remote addIceCandidate calls:
-      // transmit SDP answer and inject queued remote ICE candidates concurrently.
-      const sendAnswerPromise = sendSignal("answer", {
-        type: answer.type,
-        sdp: answer.sdp,
-        negotiationId: remoteNegotiationId
-      });
-      const flushIcePromise = flushRemoteCandidates();
-      await sendAnswerPromise;
-      callProfiler.mark("answer_sent", profileSessionId);
-      logCallEvent("SDP ответ", "отправлен");
-      await flushIcePromise;
+      const pauseIceForAnswer = isEitherPeerSlow();
+      if (pauseIceForAnswer) iceBatcher.setPaused(true);
+      try {
+        const rawAnswer = await pc.createAnswer();
+        const answer = await applyLocalDescriptionWithOpusTuning(pc, rawAnswer);
+        callProfiler.mark("answer_local_set", profileSessionId);
+        callProfiler.mark("answer_send_start", profileSessionId);
+        // Do not stall SDP answer upload behind remote addIceCandidate calls or
+        // competing local ICE POSTs on a 66 kbps uplink: transmit SDP answer first,
+        // then flush all gathered local ICE candidates together in one compact batch.
+        const sendAnswerPromise = sendSignal("answer", {
+          type: answer.type,
+          sdp: answer.sdp,
+          negotiationId: remoteNegotiationId
+        });
+        const flushIcePromise = flushRemoteCandidates();
+        await sendAnswerPromise;
+        callProfiler.mark("answer_sent", profileSessionId);
+        logCallEvent("SDP ответ", "отправлен");
+        await flushIcePromise;
+      } finally {
+        if (pauseIceForAnswer) iceBatcher.setPaused(false);
+      }
       showConnectedControls("Соединяю аудио…");
       processedSignalSequences.add(signal.sequence);
       return true;
@@ -3473,6 +3536,12 @@ async function processSignal(signal) {
       await pc.setRemoteDescription({ type: signal.payload.type, sdp: signal.payload.sdp });
       callProfiler.mark("answer_remote_set", profileSessionId);
       logCallEvent("SDP ответ", "получен");
+      if (networkRecoveryActive && !isPeerConnected()) {
+        // Fresh SDP answer just arrived and ICE checking is starting now: re-arm the
+        // recovery watchdog so an older offer-era timer never tears down live checking!
+        recoveryWatchdogExtendedForRelay = false;
+        armRecoveryWatchdog();
+      }
       await flushRemoteCandidates();
       processedSignalSequences.add(signal.sequence);
       return true;
@@ -3547,7 +3616,7 @@ function syncCallPollingCadence({ immediateSignals = false, immediateState = fal
     peerConnected: isPeerConnected(),
     realtimeOpen: realtimeConnected(),
     recoveryPending,
-    slowNetwork: isSlowNetwork()
+    slowNetwork: isEitherPeerSlow()
   });
 
   if (signalMs !== activeSignalPollMs) {
@@ -3628,6 +3697,7 @@ async function pollCallState() {
   const path = callPath();
   try {
     const result = await api(path, { signal: ensureCallAbortSignal() });
+    lastStatePollAt = Date.now();
     const latest = result.call;
     if (!matchesCallResponse(currentCall, polledCallId, latest)) return;
 
@@ -4655,6 +4725,9 @@ function cleanupMedia() {
   remotePeerOpusHints = null;
   lastRelayActivityAt = 0;
   recoveryWatchdogExtendedForRelay = false;
+  callLastCongestedBitrateBps = null;
+  lastStatePollAt = 0;
+  lastOfferSentAt = 0;
   setCallActivityFlag(false);
   abortCallRequests();
   initialConnectionWatchdog.disarm();
@@ -4703,6 +4776,7 @@ function cleanupMedia() {
 
 function cleanupPeerConnection() {
   peerCreationEpoch += 1;
+  abortNegotiationRequests();
   disposePrewarmedIncoming();
   stopFirstAudioFrameProbe();
   iceBatcher.clear();
@@ -4757,6 +4831,9 @@ function resetCallRuntime() {
   remotePeerOpusHints = null;
   lastRelayActivityAt = 0;
   recoveryWatchdogExtendedForRelay = false;
+  callLastCongestedBitrateBps = null;
+  lastStatePollAt = 0;
+  lastOfferSentAt = 0;
   setCallActivityFlag(false);
   abortCallRequests();
   initialConnectionWatchdog.disarm();

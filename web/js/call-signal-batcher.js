@@ -8,6 +8,7 @@ export function createIceCandidateBatcher({
   immediateFirst = false,
   shouldDelayFirst = null,
   isUrgent = null,
+  urgentOncePerEpoch = false,
   prioritize = null,
   setTimer = setTimeout,
   clearTimer = clearTimeout
@@ -16,6 +17,8 @@ export function createIceCandidateBatcher({
   let timer = null;
   let epoch = 0;
   let flushedInEpoch = false;
+  let urgentFlushedInEpoch = false;
+  let paused = false;
 
   function resolveWindowMs() {
     const resolved = typeof windowMs === "function" ? windowMs() : windowMs;
@@ -23,7 +26,7 @@ export function createIceCandidateBatcher({
   }
 
   function schedule() {
-    if (timer !== null) return;
+    if (paused || timer !== null) return;
     timer = setTimer(() => {
       timer = null;
       void flushNow();
@@ -32,10 +35,13 @@ export function createIceCandidateBatcher({
 
   function push(item) {
     queue.push(item);
-    const urgent = typeof isUrgent === "function" && Boolean(isUrgent(item));
+    if (paused) return;
+    const rawUrgent = typeof isUrgent === "function" && Boolean(isUrgent(item));
+    const urgent = rawUrgent && (!urgentOncePerEpoch || !urgentFlushedInEpoch);
     const delayFirst = typeof shouldDelayFirst === "function" && Boolean(shouldDelayFirst(item));
     const leadingEdge = immediateFirst && !flushedInEpoch && !delayFirst;
     if (leadingEdge || urgent || queue.length >= maxBatch) {
+      if (urgent) urgentFlushedInEpoch = true;
       void flushNow();
       return;
     }
@@ -58,9 +64,18 @@ export function createIceCandidateBatcher({
     await flush(batch, currentEpoch);
   }
 
+  function setPaused(nextPaused) {
+    paused = Boolean(nextPaused);
+    if (!paused && queue.length) {
+      void flushNow();
+    }
+  }
+
   function clear() {
     epoch += 1;
     flushedInEpoch = false;
+    urgentFlushedInEpoch = false;
+    paused = false;
     if (timer !== null) {
       clearTimer(timer);
       timer = null;
@@ -72,5 +87,5 @@ export function createIceCandidateBatcher({
     return queue.length;
   }
 
-  return { push, flushNow, clear, pendingCount };
+  return { push, flushNow, setPaused, clear, pendingCount };
 }
