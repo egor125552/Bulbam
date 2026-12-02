@@ -42,7 +42,8 @@ const BUFFERBLOAT_DRAIN_RTT = 1.0;
 const BUFFERBLOAT_DRAIN_INFLATION = 0.45;
 const EXTREME_ABSOLUTE_RTT = 0.72;
 const CRITICAL_ABSOLUTE_RTT = 1.2;
-const HIGH_ABSOLUTE_RTT = 0.48;
+const HIGH_ABSOLUTE_RTT = 0.62;
+const HOLD_ABSOLUTE_RTT = 0.44;
 const SEVERE_JITTER_SEC = 0.13;
 const DEGRADED_JITTER_SEC = 0.075;
 const GOOD_JITTER_SEC = 0.055;
@@ -220,9 +221,12 @@ export function classifySmartSenderNetwork(sample, baselineRtt = null) {
   }
 
   const lossGood = effectiveLoss === null || effectiveLoss <= GOOD_LOSS;
+  // Never treat a steady high-RTT cellular/EDGE link (>= 440 ms) as "good" on stale
+  // STUN ticks — otherwise fresh ticks hold/cut while stale ticks bump bitrate back up
+  // in an endless 8 <-> 12 kbps sawtooth!
   const rttGood = rtt !== null
-    ? (rttInflation !== null ? rttInflation <= GOOD_RTT_INFLATION : rtt <= GOOD_RTT)
-    : (rawRtt === null || (baseRtt !== null ? (rawRtt - baseRtt) <= GOOD_RTT_INFLATION : rawRtt <= GOOD_RTT));
+    ? (rtt < HOLD_ABSOLUTE_RTT && (rttInflation !== null ? rttInflation <= GOOD_RTT_INFLATION : rtt <= GOOD_RTT))
+    : (rawRtt === null || (rawRtt < HOLD_ABSOLUTE_RTT && (baseRtt !== null ? (rawRtt - baseRtt) <= GOOD_RTT_INFLATION : rawRtt <= GOOD_RTT)));
   const jitterGood = jitter === null || jitter <= GOOD_JITTER_SEC;
 
   if (lossGood && rttGood && jitterGood) {
@@ -288,6 +292,10 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
     next.postRecovery = false;
     next.severeStreak = (next.severeStreak || 0) + 1;
     next.hadCongestion = true;
+    if (next.lastProbeUpAt && (Date.now() - next.lastProbeUpAt) <= 12_000) {
+      next.probeBackoffStreak = Math.min(4, (next.probeBackoffStreak || 0) + 1);
+      next.lastProbeUpAt = 0;
+    }
     // Drop fast (0.45x on extreme Edge loss/RTT, 0.55x on severe for named profiles,
     // 0.6x for generic unnamed profiles). On extreme zero-loss bufferbloat (RTT >= 2.5s
     // or sustained >= 2 severe ticks with RTT >= 1s / +450ms), immediately drain to
@@ -297,10 +305,23 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
       ? 0.45
       : (next.hasNamedProfile ? 0.55 : 0.6);
     let reduced = clampBitrate(roundBitrate(next.currentBitrate * factor, next.floorBitrate), next);
+    // When blasting a high music/studio rate (>= 96 kbps) and RTT queue inflation is severe,
+    // immediately cut down into the safe speech range instead of pouring 100+ KB into a narrow pipe.
+    if (
+      next.hasNamedProfile &&
+      next.currentBitrate >= 96_000 &&
+      classification?.rttInflation !== null &&
+      classification?.rttInflation >= SEVERE_RTT_INFLATION
+    ) {
+      reduced = clampBitrate(Math.min(reduced, 40_000), next);
+    }
     const shouldEmergencyDrain = Boolean(
       next.hasNamedProfile &&
       reduced > 20_000 &&
-      (classification?.severeBufferbloat || (classification?.bufferbloatDrain && next.severeStreak >= 2))
+      (
+        classification?.severeBufferbloat ||
+        (classification?.bufferbloatDrain && (next.severeStreak >= 2 || classification?.extreme))
+      )
     );
     if (shouldEmergencyDrain) {
       const drainTarget = classification?.extreme ? 16_000 : 20_000;
@@ -317,8 +338,15 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
     next.goodSamples = 0;
     next.postRecovery = false;
     next.hadCongestion = true;
+    if (next.lastProbeUpAt && (Date.now() - next.lastProbeUpAt) <= 12_000) {
+      next.probeBackoffStreak = Math.min(4, (next.probeBackoffStreak || 0) + 1);
+      next.lastProbeUpAt = 0;
+    }
     next.badSamples += 1;
-    const factor = next.badSamples >= 2 ? 0.72 : 0.8;
+    // High music/studio bitrates (>= 64 kbps) must shed load rapidly when queue inflation
+    // or loss starts, instead of spending 10 seconds stepping down from 192 kbps.
+    const highRateFastShed = next.hasNamedProfile && next.currentBitrate >= 64_000;
+    const factor = highRateFastShed ? 0.62 : (next.badSamples >= 2 ? 0.72 : 0.8);
     const reduced = clampBitrate(roundBitrate(next.currentBitrate * factor, next.floorBitrate), next);
     next.currentBitrate = bweCap !== null ? Math.min(reduced, bweCap) : reduced;
     next.mode = "снижение";
@@ -338,7 +366,17 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
 
   if (level === "good") {
     next.goodSamples += 1;
-    const requiredSamples = next.postRecovery ? 2 : 3;
+    // Clear probe ceiling backoff quickly when returning to a genuinely fast link (Wi-Fi/4G).
+    if (bwe !== null && bwe >= 140_000 && next.probeBackoffStreak) {
+      next.probeBackoffStreak = 0;
+    }
+    const postCongestionLowHold = Boolean(next.hadCongestion && next.hasNamedProfile && next.currentBitrate <= 16_000);
+    const backoffHold = (next.probeBackoffStreak || 0) > 0 && next.currentBitrate <= 24_000
+      ? Math.min(30, 6 * Math.pow(2, next.probeBackoffStreak - 1))
+      : 0;
+    const requiredSamples = next.postRecovery
+      ? 2
+      : Math.max(postCongestionLowHold ? 5 : 3, backoffHold);
     if (next.goodSamples >= requiredSamples) {
       next.goodSamples = 0;
       const slowRamp = Boolean(slowNetwork || ultraSlowNetwork || state.remoteSlowPeer);
@@ -362,8 +400,15 @@ export function nextSmartAdaptiveBitrate(state, classification, availableOutgoin
       const probeCap = (bweCap !== null && next.currentBitrate <= 24_000 && bwe !== null && bwe <= next.currentBitrate * 3)
         ? clampBitrate(Math.max(bweCap, next.currentBitrate + probeIncrement), next)
         : bweCap;
+      const beforeProbe = next.currentBitrate;
       next.currentBitrate = probeCap !== null ? Math.min(candidate, probeCap) : candidate;
-      if (next.currentBitrate >= next.maxBitrate) next.postRecovery = false;
+      if (next.currentBitrate > beforeProbe && next.hadCongestion && beforeProbe <= 24_000) {
+        next.lastProbeUpAt = Date.now();
+      }
+      if (next.currentBitrate >= next.maxBitrate) {
+        next.postRecovery = false;
+        next.probeBackoffStreak = 0;
+      }
       next.mode = next.currentBitrate >= next.maxBitrate ? "максимум" : "восстановление";
     } else if (next.currentBitrate >= next.maxBitrate) {
       next.currentBitrate = clampBitrate(next.currentBitrate, next);
@@ -516,8 +561,19 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
     peerCount,
     slowNetwork: slowNetwork || activeRemoteSlow
   });
-  const effectiveMaxBitrate = enabled && activeRemoteSlow
-    ? remotePeerBitrateCap(baseBounds, { remoteSlowPeer: true, remoteMaxBitrate: incomingRemoteMax })
+  const remoteHintActive = Boolean(
+    state &&
+    Number.isFinite(state.remoteHintCap) &&
+    state.remoteHintCap > 0 &&
+    Date.now() < (state.remoteHintUntil || 0)
+  );
+  const effectiveMaxBitrate = enabled
+    ? Math.min(
+      activeRemoteSlow
+        ? remotePeerBitrateCap(baseBounds, { remoteSlowPeer: true, remoteMaxBitrate: incomingRemoteMax })
+        : baseBounds.maxBitrate,
+      remoteHintActive ? Math.max(baseBounds.floorBitrate, state.remoteHintCap) : baseBounds.maxBitrate
+    )
     : baseBounds.maxBitrate;
   const bounds = { floorBitrate: baseBounds.floorBitrate, maxBitrate: effectiveMaxBitrate };
   const profileId = profile?.id ?? "normal";
@@ -729,6 +785,8 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
   state.severeStreak = next.severeStreak || 0;
   state.postRecovery = next.postRecovery;
   state.hadCongestion = Boolean(next.hadCongestion);
+  state.lastProbeUpAt = next.lastProbeUpAt || 0;
+  state.probeBackoffStreak = next.probeBackoffStreak || 0;
   state.mode = next.mode;
   state.lastReason = classification.reason;
 
@@ -764,6 +822,56 @@ export async function stepAdaptiveBitrateWithStats(sender, profile, reports, opt
 
   state.sumBitrateSamples += state.currentBitrate;
   state.sampleCount += 1;
+  return state.currentBitrate;
+}
+
+export async function applyRemoteBitrateHint(sender, {
+  maxBitrate = 16_000,
+  ttlMs = 20_000,
+  reason = "ограничение от собеседника"
+} = {}, stateKey = null) {
+  const key = stateKey ?? sender;
+  const state = key ? (senderStates.get(key) ?? (key !== sender && sender ? senderStates.get(sender) : null)) : null;
+  if (!state || !state.enabled || !sender) return null;
+  const capped = clampBitrate(roundBitrate(maxBitrate, state.floorBitrate), {
+    floorBitrate: state.floorBitrate,
+    maxBitrate: Math.max(state.floorBitrate, state.maxBitrate)
+  });
+  state.remoteHintCap = capped;
+  state.remoteHintUntil = Date.now() + Math.max(5_000, Math.min(60_000, Number(ttlMs) || 20_000));
+  state.hadCongestion = true;
+  state.goodSamples = 0;
+  state.badSamples = 0;
+  if (capped < state.currentBitrate) {
+    const previousBitrate = state.currentBitrate;
+    state.currentBitrate = capped;
+    state.mode = "ограничение канала";
+    state.lastReason = reason;
+    state.changeCount += 1;
+    state.minBitrateSeen = Math.min(state.minBitrateSeen, state.currentBitrate);
+    const applyResult = await applyBitrate(sender, state);
+    if (typeof state.onBitrateChange === "function") {
+      try {
+        state.onBitrateChange({
+          initial: false,
+          previousBitrate,
+          nextBitrate: state.currentBitrate,
+          floorBitrate: state.floorBitrate,
+          maxBitrate: state.maxBitrate,
+          profileId: state.profileId,
+          mode: state.mode,
+          reason,
+          effectiveLoss: null,
+          rttMs: null,
+          jitterMs: null,
+          bweKbps: null,
+          actualSentKbps: state.actualSentKbps,
+          applied: applyResult.ok,
+          errorName: applyResult.errorName
+        });
+      } catch {}
+    }
+  }
   return state.currentBitrate;
 }
 
@@ -982,9 +1090,23 @@ export function extractSmartSenderSample(reports, prevCounters = null) {
   let effectiveRtt = null;
   let rttStale = false;
   if (roundTripTime !== null && !remoteRttStale) {
-    effectiveRtt = roundTripTime;
+    effectiveRtt = (pairRtt !== null && !pairRttStale)
+      ? Math.max(roundTripTime, pairRtt)
+      : roundTripTime;
   } else if (pairRtt !== null && !pairRttStale) {
-    effectiveRtt = pairRtt;
+    // Never let a low local-hop STUN RTT erase a fresh high RTCP congestion spike
+    // while remote-inbound-rtp is still waiting for its next 3-5s RR interval.
+    if (roundTripTime !== null && roundTripTime >= 0.45 && pairRtt < roundTripTime * 0.5) {
+      effectiveRtt = roundTripTime;
+      rttStale = true;
+    } else {
+      effectiveRtt = pairRtt;
+    }
+  } else if (roundTripTime !== null && pairRtt !== null) {
+    // Both sources are stale: preserve the higher RTT (e.g. 5265 ms RTCP spike)
+    // instead of snapping back to a frozen pre-congestion 145 ms STUN RTT!
+    effectiveRtt = Math.max(roundTripTime, pairRtt);
+    rttStale = true;
   } else if (pairRtt !== null) {
     effectiveRtt = pairRtt;
     rttStale = pairRttStale;

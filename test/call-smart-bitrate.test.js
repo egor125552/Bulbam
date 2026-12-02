@@ -1,9 +1,11 @@
 import { describe, expect, test } from "vitest";
 import { AUDIO_PROFILES } from "../web/js/audio-profile-core.js";
 import {
+  applyRemoteBitrateHint,
   bitrateBounds,
   classifySmartSenderNetwork,
   configureAdaptiveBitrate,
+  extractSmartSenderSample,
   getAdaptiveBitrateSnapshot,
   initialBitrateForNetwork,
   stepAdaptiveBitrateWithStats
@@ -153,5 +155,56 @@ describe("smart auto-bitrate across all 4 Bulbam audio profiles", () => {
     expect(locked).toBe(80_000);
     expect(sender.currentApplied()).toBe(80_000);
     expect(getAdaptiveBitrateSnapshot(sender)?.enabled).toBe(false);
+  });
+
+  test("does not oscillate 8 <-> 12 kbps on steady 500ms EDGE link across fresh and stale STUN ticks", () => {
+    // Fresh tick at 510 ms over 500 ms baseline (+10 ms inflation, 0% loss) -> steady, NOT degraded!
+    const fresh = classifySmartSenderNetwork(
+      { fractionLost: 0, roundTripTime: 0.51, rttStale: false, jitter: 0.012 },
+      0.50
+    );
+    expect(fresh.level).toBe("steady");
+
+    // Stale tick between STUN intervals at 510 ms -> ALSO steady, NOT good (kills 8<->12 sawtooth)!
+    const stale = classifySmartSenderNetwork(
+      { fractionLost: 0, roundTripTime: 0.51, rttStale: true, jitter: 0.012 },
+      0.50
+    );
+    expect(stale.level).toBe("steady");
+  });
+
+  test("never snaps back to stale 145ms pairRtt between 5265ms RTCP congestion reports", () => {
+    const first = extractSmartSenderSample(new Map([
+      ["rem", { type: "remote-inbound-rtp", kind: "audio", fractionLost: 0, roundTripTime: 5.265, roundTripTimeMeasurements: 12 }],
+      ["pair", { type: "candidate-pair", selected: true, currentRoundTripTime: 0.145, responsesReceived: 7 }]
+    ]), null);
+    expect(first.sample.roundTripTime).toBeCloseTo(5.265, 3);
+
+    // Next 1s poll: neither RTCP nor STUN counter incremented -> must preserve 5.265s stale, NOT 0.145s!
+    const second = extractSmartSenderSample(new Map([
+      ["rem", { type: "remote-inbound-rtp", kind: "audio", fractionLost: 0, roundTripTime: 5.265, roundTripTimeMeasurements: 12 }],
+      ["pair", { type: "candidate-pair", selected: true, currentRoundTripTime: 0.145, responsesReceived: 7 }]
+    ]), first.counters);
+    expect(second.sample.roundTripTime).toBeCloseTo(5.265, 3);
+    expect(second.sample.rttStale).toBe(true);
+  });
+
+  test("applyRemoteBitrateHint immediately clamps a 192 kbps music sender to protect a narrow peer downlink", async () => {
+    const sender = makeFakeSender({ rejectUnsupportedEncodingFields: true });
+    await configureAdaptiveBitrate(sender, AUDIO_PROFILES.music, { enabled: true });
+    expect(sender.currentApplied()).toBe(192_000);
+
+    const capped = await applyRemoteBitrateHint(sender, { maxBitrate: 16_000, ttlMs: 20_000 });
+    expect(capped).toBe(16_000);
+    expect(sender.currentApplied()).toBe(16_000);
+
+    // Subsequent clean Wi-Fi ticks on the sender side must stay capped while hint TTL is active
+    for (let i = 0; i < 4; i += 1) {
+      const rate = await stepAdaptiveBitrateWithStats(sender, AUDIO_PROFILES.music, new Map([
+        ["rem", { type: "remote-inbound-rtp", kind: "audio", fractionLost: 0, roundTripTime: 0.08, roundTripTimeMeasurements: i + 1 }],
+        ["pair", { type: "candidate-pair", selected: true, currentRoundTripTime: 0.08, responsesReceived: i + 1 }]
+      ]), { enabled: true });
+      expect(rate).toBeLessThanOrEqual(16_000);
+    }
   });
 });

@@ -64,9 +64,9 @@ export function isSlowNetwork() {
 
 function defaultTimeoutMs(method) {
   if (isSlowNetwork()) {
-    return method === "GET" ? 28_000 : 40_000;
+    return method === "GET" ? 14_000 : 18_000;
   }
-  return method === "GET" ? 12_000 : 20_000;
+  return method === "GET" ? 10_000 : 16_000;
 }
 
 function canRetryRequest(path, method, options) {
@@ -112,8 +112,14 @@ export async function api(path, options = {}) {
   const maxRetries = canRetryRequest(path, method, options)
     ? Math.max(0, Math.min(3, typeof options.retries === "number" ? options.retries : retryDelays.length))
     : 0;
+  // Cap total wall-clock budget across all retries so a single request never stacks
+  // 3x28s = 68-87s on EDGE/66k and blocks call recovery.
+  const totalBudgetMs = maxRetries > 0
+    ? Math.min(28_000, Math.max(timeoutMs, Math.round(timeoutMs * 1.6)))
+    : timeoutMs;
+  const deadlineAt = started + totalBudgetMs;
 
-  const { retries: _ignoredRetries, timeoutMs: _ignoredTimeout, ...rawFetchOptions } = options;
+  const { retries: _ignoredRetries, timeoutMs: _ignoredTimeout, optional = false, ...rawFetchOptions } = options;
   const fetchOptions = {
     cache: "no-store",
     credentials: "same-origin",
@@ -131,10 +137,16 @@ export async function api(path, options = {}) {
   let response = null;
   let lastNetworkError = null;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const remainingMs = deadlineAt - Date.now();
+    if (attempt > 0 && remainingMs < 1_500) break;
+    const attemptTimeoutMs = attempt === 0
+      ? Math.min(timeoutMs, Math.max(1_000, remainingMs))
+      : Math.min(timeoutMs, Math.max(1_500, remainingMs));
     try {
-      response = await fetchWithTimeout(path, fetchOptions, timeoutMs);
+      response = await fetchWithTimeout(path, fetchOptions, attemptTimeoutMs);
       if (attempt < maxRetries && RETRYABLE_STATUSES.has(response.status)) {
         const waitMs = retryDelays[Math.min(attempt, retryDelays.length - 1)];
+        if ((deadlineAt - Date.now()) <= waitMs + 1_500) break;
         await new Promise((resolve) => setTimeout(resolve, waitMs));
         continue;
       }
@@ -146,13 +158,20 @@ export async function api(path, options = {}) {
         break;
       }
       const waitMs = retryDelays[Math.min(attempt, retryDelays.length - 1)];
+      if ((deadlineAt - Date.now()) <= waitMs + 1_500) break;
       await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
 
   if (lastNetworkError || !response) {
-    observedSlowNetworkUntil = Date.now() + 120_000;
     const error = lastNetworkError || new Error("Сеть недоступна.");
+    // Intentional caller aborts (e.g. superseding an old SDP/ICE request or ending a call)
+    // or best-effort optional hints must never latch slow-network mode or spam error logs.
+    if (options.signal?.aborted || optional) {
+      logTraceEvent("Сеть", "API запрос отменён", operation, { durationMs: Date.now() - started });
+      throw error;
+    }
+    observedSlowNetworkUntil = Date.now() + 120_000;
     logDiagnostic("Сервер", "сбой сети", operation);
     logTraceEvent('Ошибки','API ошибка транспорта',diagnosticErrorName(error),{durationMs:Date.now()-started});
     throw error;
