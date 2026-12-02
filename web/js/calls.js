@@ -28,6 +28,7 @@ import { computeCallPollingIntervals } from "./call-polling-policy.js";
 import {
   initialBitrateForNetwork,
   stepAdaptiveBitrateWithStats,
+  applyRemoteBitrateHint,
   markBitrateNetworkRecovered,
   stopAdaptiveBitrate,
   getAdaptiveBitrateSnapshot
@@ -81,6 +82,8 @@ let iceServersFetchedAt = 0;
 let icePrefetchTimer = null;
 let disconnectRecoveryTimer = null;
 let recoveryWatchdogTimer = null;
+let stableRecoveryResetTimer = null;
+let lastBitrateHintSentAt = 0;
 let recoveryAttempt = 0;
 let qualityMonitorTimer = null;
 let callTimerInterval = null;
@@ -2672,7 +2675,20 @@ function handlePeerConnectionState(pc) {
     if (!callTelemetrySummary.connectedAt) callTelemetrySummary.connectedAt = lastConnectedAt;
     const recovered = networkRecoveryActive;
     clearAutomaticRecoveryTimers();
-    recoveryAttempt = 0;
+    // Do NOT zero recoveryAttempt immediately on a brief ICE/connected flicker:
+    // require 8 seconds of sustained connected state so flaky routes escalate to
+    // attempt 2 (full PeerConnection rebuild) instead of looping attempt 1 forever.
+    clearTimeout(stableRecoveryResetTimer);
+    if (recoveryAttempt > 0) {
+      const stablePc = pc;
+      const stableGen = callSessionGeneration;
+      stableRecoveryResetTimer = setTimeout(() => {
+        stableRecoveryResetTimer = null;
+        if (stableGen === callSessionGeneration && peerConnection === stablePc && isPeerConnected()) {
+          recoveryAttempt = 0;
+        }
+      }, 8_000);
+    }
     recoveryWatchdogExtendedForRelay = false;
     networkRecoveryActive = false;
     applyJitterBufferToPeer(pc, jitterController.onConnected({ recovered }));
@@ -2900,9 +2916,11 @@ function clearAutomaticRecoveryTimers() {
   clearTimeout(disconnectRecoveryTimer);
   clearTimeout(recoveryWatchdogTimer);
   clearTimeout(missingRelayRecoveryTimer);
+  clearTimeout(stableRecoveryResetTimer);
   disconnectRecoveryTimer = null;
   recoveryWatchdogTimer = null;
   missingRelayRecoveryTimer = null;
+  stableRecoveryResetTimer = null;
 }
 
 function startQualityMonitoring(pc) {
@@ -3109,6 +3127,38 @@ async function sampleInboundAudioQuality(pc) {
         if (jitterController.consumeFlushRequest()) {
           flushRemoteAudioElementBuffer(pc, actualBufferDelayMs);
         }
+
+        // Downlink congestion brake: if the remote peer (e.g. Wi-Fi "music" 192 kbps)
+        // is flooding our narrow downlink (66 kbps / EDGE) so our playout buffer or RTT
+        // is exploding, send one lightweight bitrate-cap hint so the remote sender drops
+        // to 14-20 kbps immediately instead of pouring 100+ KB into the queue.
+        const recvSnap = getAdaptiveBitrateSnapshot(audioSender, pc);
+        const rxKbps = recvSnap?.actualRecvKbps ?? null;
+        const acuteDownlinkOverload = Boolean(
+          settings.smartAutoBitrate &&
+          currentCall?.status === "accepted" &&
+          !isGroupCall(currentCall) &&
+          rxKbps !== null &&
+          rxKbps >= 32 &&
+          (
+            (Number.isFinite(actualBufferDelayMs) && actualBufferDelayMs >= 650) ||
+            (pairRttMs !== null && pairRttMs >= 700) ||
+            lossRate >= 0.08
+          )
+        );
+        if (acuteDownlinkOverload && (Date.now() - lastBitrateHintSentAt) >= 12_000) {
+          lastBitrateHintSentAt = Date.now();
+          const severeOverload = Boolean(
+            (pairRttMs !== null && pairRttMs >= 1_500) ||
+            (Number.isFinite(actualBufferDelayMs) && actualBufferDelayMs >= 1_200) ||
+            lossRate >= 0.15
+          );
+          void sendSignal("hint", {
+            type: "bitrate-cap",
+            maxBitrate: severeOverload ? 14_000 : 20_000,
+            ttlMs: 20_000
+          }).catch(() => {});
+        }
       } else if (current.packetsReceived > 0) {
         lastInboundPacketAt = Date.now();
       }
@@ -3201,7 +3251,7 @@ function flushRemoteAudioElementBuffer(pc, observedDelayMs = null) {
   // audioEl.srcObject does not reset NetEQ and only injects audible chops on EDGE.
   // Keep NetEQ draining via jitterBufferTarget=0 unless delay is catastrophically hung.
   const supportsTargetDrain = Boolean(receiver && ("jitterBufferTarget" in receiver));
-  if (supportsTargetDrain && isSlowNetwork() && Number.isFinite(observedDelayMs) && observedDelayMs < 1_400) {
+  if (supportsTargetDrain && Number.isFinite(observedDelayMs) && observedDelayMs < 2_200) {
     return;
   }
   const wasStopping = remoteAudioStopping;
@@ -3327,14 +3377,15 @@ async function sendSignal(kind, payload, { targetUserId = null } = {}) {
   // Capture the current call so an old request cannot mutate the next one's cursor.
   const sendingCallId = currentCall.callId;
   const path = callPath("/signals");
-  const retries = kind === "ice" ? 1 : 2;
+  const retries = kind === "hint" ? 0 : (kind === "ice" ? 1 : 2);
   const body = targetUserId ? { kind, payload, targetUserId } : { kind, payload };
-  const signal = kind === "resume" ? ensureCallAbortSignal() : ensureNegotiationAbortSignal();
+  const signal = (kind === "resume" || kind === "hint") ? ensureCallAbortSignal() : ensureNegotiationAbortSignal();
   try {
     const result = await api(path, {
       method: "POST",
       retries,
-      timeoutMs: isSlowNetwork() ? 12_000 : 8_000,
+      timeoutMs: kind === "hint" ? 10_000 : (isSlowNetwork() ? 12_000 : 8_000),
+      optional: kind === "hint",
       signal,
       body: JSON.stringify(body)
     });
@@ -3342,7 +3393,7 @@ async function sendSignal(kind, payload, { targetUserId = null } = {}) {
     if (result.signal?.sequence) processedSignalSequences.add(result.signal.sequence);
     if (kind !== "ice") logCallEvent("сигнал отправлен", kind);
   } catch (error) {
-    if (error?.name === "AbortError") return;
+    if (error?.name === "AbortError" || kind === "hint") return;
     if (currentCall?.callId === sendingCallId)
       logCallEvent("сигнал ошибка", `${kind}, ${String(error?.name || "network")}`);
     throw error;
@@ -3413,6 +3464,23 @@ async function processSignal(signal) {
   const processingCallId = currentCall.callId;
   if (signal.kind !== "ice") logCallEvent("сигнал получен", signal.kind);
   try {
+    if (signal.kind === "hint") {
+      if (signal.payload?.type === "bitrate-cap" && peerConnection) {
+        const audioSender = peerConnection.getSenders?.().find((candidate) => candidate.track?.kind === "audio");
+        if (audioSender) {
+          const requestedCap = Number(signal.payload?.maxBitrate);
+          const requestedTtl = Number(signal.payload?.ttlMs);
+          await applyRemoteBitrateHint(audioSender, {
+            maxBitrate: Number.isFinite(requestedCap) && requestedCap >= 6_000 ? requestedCap : 16_000,
+            ttlMs: Number.isFinite(requestedTtl) && requestedTtl >= 5_000 ? requestedTtl : 20_000,
+            reason: "ограничение от собеседника"
+          }, peerConnection);
+        }
+      }
+      processedSignalSequences.add(signal.sequence);
+      return true;
+    }
+
     if (signal.kind === "resume") {
       if (currentCall.direction === "outgoing" && !recoveryPending) {
         const hard = signal.payload?.mode === "rebuild";
@@ -3421,11 +3489,15 @@ async function processSignal(signal) {
         const isPeerMediaStall = reason === "media-stall" || reason === "inbound-audio-stall";
         const createdAt = Number(signal.createdAt) || 0;
         const healthyAudio = isAudioFlowingRecently();
-        // Never reject a callee's one-way media-stall resume just because the offerer
-        // still hears the callee: the callee's own inbound track may be frozen at 0 kbps.
-        const isStaleDuringHealthyCall = isPeerConnected() && !isManualClientReconnect && !isPeerMediaStall && (
-          healthyAudio || !(hard && createdAt > lastConnectedAt + 5_000)
-        );
+        // A resume created AFTER we already connected (createdAt > lastConnectedAt + 5s)
+        // is a fresh request from a peer whose side genuinely dropped (e.g. one-sided
+        // ICE disconnected or unidirectional media loss), NOT a delayed stale signal.
+        const isFreshPostConnectResume = Boolean(createdAt > 0 && lastConnectedAt > 0 && createdAt > lastConnectedAt + 5_000);
+        const isStaleDuringHealthyCall = isPeerConnected() &&
+          !isManualClientReconnect &&
+          !isPeerMediaStall &&
+          !isFreshPostConnectResume &&
+          (healthyAudio || !hard);
         const alreadyNegotiatingFreshOffer = Boolean(
           networkRecoveryActive &&
           !isManualClientReconnect &&
@@ -3441,7 +3513,7 @@ async function processSignal(signal) {
           await recoverCallConnection({
             hard: isSlowNetwork() && !isManualClientReconnect && !hard ? false : hard,
             reason,
-            force: isManualClientReconnect || isPeerMediaStall
+            force: isManualClientReconnect || isPeerMediaStall || isFreshPostConnectResume
           });
         }
       }
@@ -3810,9 +3882,10 @@ async function getIceServers({ refresh = false } = {}) {
     const requestToken = iceRequestEpoch.token();
     logCallEvent("запрос TURN", "обновление серверов");
     callProfiler.mark("ice_fetch_start", profileSessionId);
+    const hasCachedTurn = turnAvailable(lastIceServers);
     iceServersPromise = api("/api/v1/calls/ice", {
-      timeoutMs: isSlowNetwork() ? 10_000 : 7_000,
-      retries: 1
+      timeoutMs: hasCachedTurn ? 6_000 : (isSlowNetwork() ? 10_000 : 7_000),
+      retries: hasCachedTurn ? 0 : 1
     })
       .then((result) => {
         if (!iceRequestEpoch.isCurrent(requestToken)) return FALLBACK_ICE_SERVERS;
@@ -4721,6 +4794,7 @@ function cleanupMedia() {
   callTelemetrySummary = null;
   silentMediaStallTicks = 0;
   lastMediaStallRecoveryAt = 0;
+  lastBitrateHintSentAt = 0;
   lastTransportActivitySnapshot = null;
   remotePeerOpusHints = null;
   lastRelayActivityAt = 0;

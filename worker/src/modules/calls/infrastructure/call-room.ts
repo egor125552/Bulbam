@@ -43,7 +43,7 @@ export interface CallRoomSignal {
   callId: string;
   senderUserId: string;
   targetUserId?: string;
-  kind: "offer" | "answer" | "ice" | "resume";
+  kind: "offer" | "answer" | "ice" | "resume" | "hint";
   payload: unknown;
   createdAt: number;
 }

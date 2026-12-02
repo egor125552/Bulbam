@@ -531,7 +531,7 @@ function validateSignal(body: Record<string, unknown>): {
   targetUserId?: string;
 } {
   const kind = body.kind;
-  if (kind !== "offer" && kind !== "answer" && kind !== "ice" && kind !== "resume") {
+  if (kind !== "offer" && kind !== "answer" && kind !== "ice" && kind !== "resume" && kind !== "hint") {
     badRequest("invalid_call_signal", "Неизвестный тип WebRTC-сигнала.");
   }
   let targetUserId: string | undefined;
@@ -547,9 +547,9 @@ function validateSignal(body: Record<string, unknown>): {
     badRequest("call_signal_too_large", "WebRTC-сигнал слишком большой.");
   }
 
-  if (kind === "resume") {
+  if (kind === "resume" || kind === "hint") {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      badRequest("invalid_call_resume", "Некорректный запрос восстановления звонка.");
+      badRequest("invalid_call_resume", "Некорректный служебный сигнал звонка.");
     }
     return { kind, payload, targetUserId };
   }

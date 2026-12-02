@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { validateVoiceStart } from "../worker/src/modules/media/domain/validation";
 import { validateFileStart, FILE_CHUNK_SIZE_BYTES } from "../worker/src/modules/media/domain/file-validation";
-import { clearObservedSlowNetwork, reportSlowNetworkSignal } from "../web/js/api.js";
+import { api, clearObservedSlowNetwork, isSlowNetwork, reportSlowNetworkSignal } from "../web/js/api.js";
 import { VoiceUploadSocket } from "../web/js/voice-upload-socket.js";
 
 const swSource = readFileSync(new URL("../web/sw.js", import.meta.url), "utf8");
@@ -162,5 +162,26 @@ describe("full-app 2G/GPRS/EDGE optimizations", () => {
     expect(fileUploaderSource).toContain("const maxConcurrency = isSlowNetwork() ? 1 : PARALLEL_CHUNKS;");
     expect(fileUploaderSource).toContain("SLOW_XHR_STALL_TIMEOUT_MS");
     expect(fileUploaderSource).toContain("armStallTimer");
+  });
+
+  test("api() intentional caller abort never latches slow-network mode or logs transport error", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn((_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      }, { once: true });
+    }));
+    try {
+      clearObservedSlowNetwork();
+      const ctrl = new AbortController();
+      const promise = api("/api/v1/calls/demo/signals", { method: "POST", signal: ctrl.signal, retries: 2, timeoutMs: 12_000 });
+      ctrl.abort();
+      await expect(promise).rejects.toMatchObject({ name: "AbortError" });
+      expect(isSlowNetwork()).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

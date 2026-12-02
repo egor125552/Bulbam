@@ -453,6 +453,28 @@ describe("calls.js Edge race guards (no ghost mic, no tearing down connected cal
     expect(pc.closed).toBe(false);
     expect(signalBodies.filter((s) => s.kind === "offer")).toHaveLength(offersBeforeStaleResume);
 
+    // Advance 6 seconds: now the remote peer genuinely drops on its side (one-sided ICE
+    // disconnected) and sends a FRESH resume with createdAt > lastConnectedAt + 5s.
+    // The caller MUST honor it immediately instead of rejecting with "аудиопоток активен"!
+    await vi.advanceTimersByTimeAsync(6_000);
+    await flush();
+    FakeWebSocket.instances[0].emit("message", {
+      data: JSON.stringify({
+        type: "call.signal",
+        callId: call.callId,
+        signal: {
+          callId: call.callId,
+          senderUserId: "beta",
+          sequence: 501,
+          kind: "resume",
+          createdAt: Date.now(),
+          payload: { reason: "ice-disconnected", mode: "ice-restart" }
+        }
+      })
+    });
+    await flush();
+    expect(signalBodies.filter((s) => s.kind === "offer")).toHaveLength(offersBeforeStaleResume + 1);
+
     // Hang up cleanly -> stops mic and writes call telemetry summary to diagnostics log!
     elements.callEndButton.click();
     await flush();
