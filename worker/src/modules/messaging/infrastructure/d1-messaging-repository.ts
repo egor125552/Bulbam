@@ -243,8 +243,34 @@ export class D1MessagingRepository implements MessagingRepository {
     return output;
   }
 
-  async listMessages(conversationId: string, limit: number, viewerUserId: string): Promise<StoredMessage[]> {
+  async listMessages(
+    conversationId: string,
+    limit: number,
+    viewerUserId: string,
+    before?: { createdAt: number; messageId: string } | null
+  ): Promise<StoredMessage[]> {
     return this.runWithSchemaRepair(async () => {
+      const hasCursor = Boolean(
+        before &&
+        Number.isFinite(before.createdAt) &&
+        typeof before.messageId === "string" &&
+        before.messageId.length > 0
+      );
+      const cursorClause = hasCursor
+        ? "AND (m.created_at < ? OR (m.created_at = ? AND m.message_id < ?))"
+        : "";
+      const bindings: Array<string | number> = [
+        viewerUserId,
+        viewerUserId,
+        viewerUserId,
+        viewerUserId,
+        conversationId,
+        viewerUserId
+      ];
+      if (hasCursor && before) {
+        bindings.push(before.createdAt, before.createdAt, before.messageId);
+      }
+      bindings.push(limit);
       const result = await this.db
         .prepare(`
           SELECT ${MESSAGE_COLUMNS}, c.kind AS conversation_kind,
@@ -261,10 +287,11 @@ export class D1MessagingRepository implements MessagingRepository {
           )
           AND (c.kind='direct' OR (gm.user_id IS NOT NULL AND
             (c.history_mode='all' OR m.created_at>=gm.joined_at)))
+          ${cursorClause}
           ORDER BY m.created_at DESC, m.message_id DESC
           LIMIT ?
         `)
-        .bind(viewerUserId, viewerUserId, viewerUserId, viewerUserId, conversationId, viewerUserId, limit)
+        .bind(...bindings)
         .all<Row>();
       return (result.results ?? []).map((row) => mapMessage(row, viewerUserId)).reverse();
     });

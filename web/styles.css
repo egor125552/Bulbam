@@ -356,7 +356,8 @@ main {
 }
 
 .message-list {
-  align-content: end;
+  align-content: start;
+  align-content: safe end;
   display: grid;
   gap: 0.5rem;
   min-height: 0;
@@ -389,6 +390,12 @@ main {
 .message-empty {
   justify-self: start;
   border-bottom-left-radius: 0.3rem;
+}
+
+.message-history-more {
+  justify-self: center;
+  list-style: none;
+  margin: 0.25rem 0 0.5rem;
 }
 
 .message-pending {

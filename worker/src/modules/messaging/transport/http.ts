@@ -137,8 +137,15 @@ export async function handleMessagingHttp(
   if (messagesMatch) {
     const actor = await authenticate(request);
     if (request.method === "GET") {
-      const messages = await service.listMessages(actor, messagesMatch[1]);
-      return json({ ok: true, messages });
+      const limitParam = url.searchParams.get("limit");
+      const beforeCreatedAtParam = url.searchParams.get("beforeCreatedAt");
+      const beforeMessageIdParam = url.searchParams.get("beforeMessageId");
+      const page = await service.listMessagesPage(actor, messagesMatch[1], {
+        limit: limitParam ? Number(limitParam) : null,
+        beforeCreatedAt: beforeCreatedAtParam ? Number(beforeCreatedAtParam) : null,
+        beforeMessageId: beforeMessageIdParam
+      });
+      return json({ ok: true, messages: page.messages, hasMore: page.hasMore });
     }
     if (request.method === "POST") {
       const result = await service.sendMessage(actor, messagesMatch[1], await readJsonObject(request));

@@ -28,7 +28,12 @@ export interface MessagingRepository {
   listGroupMembers(conversationId: string): Promise<GroupMember[]>;
   listMessageReaders(conversationId: string, messageIds: string[]): Promise<Map<string, Array<{ userId: string; readAt: number }>>>;
   listConversationRecipients(conversation: Conversation): Promise<string[]>;
-  listMessages(conversationId: string, limit: number, viewerUserId: string): Promise<StoredMessage[]>;
+  listMessages(
+    conversationId: string,
+    limit: number,
+    viewerUserId: string,
+    before?: { createdAt: number; messageId: string } | null
+  ): Promise<StoredMessage[]>;
   listMessagesByIds(conversationId: string, messageIds: string[], viewerUserId: string): Promise<Map<string, StoredMessage>>;
   insertMessage(input: StoredMessage): Promise<InsertMessageResult>;
   editMessage(conversationId: string, messageId: string, text: string, editedAt: number): Promise<boolean>;

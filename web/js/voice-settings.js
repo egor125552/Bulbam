@@ -72,13 +72,14 @@ export function setupVoiceSettings() {
       shareCheckbox.checked = shareListening;
       shareCheckbox.disabled = false;
     }
+    if (cached !== null) return;
     const targetAccountId = currentAccountId;
     deferredLoadTimer = setTimeout(() => {
       deferredLoadTimer = null;
       const callActive = typeof document !== "undefined" && document.documentElement?.dataset?.bulbamCallActive === "true";
       if (generation !== settingsGeneration || targetAccountId !== currentAccountId || shareSettingLoaded || callActive) return;
       void loadShareSetting(targetAccountId, generation);
-    }, isSlowNetwork() ? 15_000 : 6_000);
+    }, isSlowNetwork() ? 20_000 : 8_000);
   });
 }
 

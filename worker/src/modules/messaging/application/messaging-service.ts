@@ -128,9 +128,30 @@ export class MessagingService {
   }
 
   async listMessages(actor: MessagingActor, rawConversationId: string) {
+    const page = await this.listMessagesPage(actor, rawConversationId, { limit: 200 });
+    return page.messages;
+  }
+
+  async listMessagesPage(
+    actor: MessagingActor,
+    rawConversationId: string,
+    options: { limit?: number | null; beforeCreatedAt?: number | null; beforeMessageId?: string | null } = {}
+  ) {
     const conversationId = validateConversationId(rawConversationId);
     const conversation = await this.requireConversation(conversationId, actor.userId);
-    const messages = await this.repository.listMessages(conversationId, 200, actor.userId);
+    const rawLimit = Number(options.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+      : 200;
+    const beforeCreatedAt = Number(options.beforeCreatedAt);
+    const beforeMessageId = typeof options.beforeMessageId === "string" ? options.beforeMessageId.trim() : "";
+    const before = Number.isFinite(beforeCreatedAt) && beforeCreatedAt > 0 && beforeMessageId
+      ? { createdAt: Math.floor(beforeCreatedAt), messageId: beforeMessageId }
+      : null;
+
+    const fetched = await this.repository.listMessages(conversationId, limit + 1, actor.userId, before);
+    const hasMore = fetched.length > limit;
+    const messages = hasMore ? fetched.slice(fetched.length - limit) : fetched;
     if ("title" in conversation) {
       const ownMessages = messages.filter((m) => m.senderUserId === actor.userId);
       const readers = await this.repository.listMessageReaders(conversationId, ownMessages.map((m) => m.messageId));
@@ -144,7 +165,7 @@ export class MessagingService {
       }
     }
     await this.enrichMessages(conversationId, messages, actor.userId);
-    return messages;
+    return { messages, hasMore };
   }
 
   async sendMessage(

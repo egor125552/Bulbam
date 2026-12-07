@@ -26,7 +26,14 @@ export function setupMessageAnnouncements() {
 
 function handleApiResponse({ path, method, payload }) {
   if (method !== "GET") return;
-  const match = String(path).match(MESSAGES_PATH);
+  let pathname = String(path);
+  let isOlderPage = false;
+  try {
+    const parsed = new URL(pathname, "https://bulbam.invalid");
+    pathname = parsed.pathname;
+    isOlderPage = parsed.searchParams.has("beforeCreatedAt");
+  } catch {}
+  const match = pathname.match(MESSAGES_PATH);
   if (!match || !Array.isArray(payload?.messages)) return;
 
   const conversationId = match[1];
@@ -40,6 +47,14 @@ function handleApiResponse({ path, method, payload }) {
       conversationId,
       new Set(serverMessages.map((message) => message?.messageId).filter(Boolean))
     );
+    return;
+  }
+
+  // Loading older history pages must never announce historical messages as new!
+  if (isOlderPage) {
+    for (const message of serverMessages) {
+      if (message?.messageId) known.add(message.messageId);
+    }
     return;
   }
 

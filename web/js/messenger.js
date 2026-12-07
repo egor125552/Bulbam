@@ -27,7 +27,10 @@ let messages = [];
 let messagesLoadState = "idle"; // "idle" | "loading" | "ready" | "error"
 let messagesLoadError = "";
 let messagesLoadRequestId = 0;
+let hasOlderMessages = false;
+let loadingOlderMessages = false;
 const messagesCacheByChat = new Map();
+const hasOlderByChat = new Map();
 let searchTimer = null;
 let unsubscribeRealtime = null;
 let pollTimer = null;
@@ -173,9 +176,12 @@ async function switchAccount(nextAccount) {
   chats = [];
   chatsLoadError = "";
   messagesCacheByChat.clear();
+  hasOlderByChat.clear();
   presenceByUserId.clear();
   selectedChat = null;
   messages = [];
+  hasOlderMessages = false;
+  loadingOlderMessages = false;
   messagesLoadState = "idle";
   messagesLoadError = "";
   resetVoicePlayers();
@@ -455,6 +461,8 @@ async function selectChat(chat, { focusHeading = false } = {}) {
   if (jumpButton) jumpButton.hidden = true;
   const cached = messagesCacheByChat.get(chat.conversationId);
   messages = Array.isArray(cached) ? [...cached] : [];
+  hasOlderMessages = Boolean(hasOlderByChat.get(chat.conversationId));
+  loadingOlderMessages = false;
   messagesLoadState = "loading";
   messagesLoadError = "";
   resetVoicePlayers();
@@ -464,6 +472,21 @@ async function selectChat(chat, { focusHeading = false } = {}) {
   window.dispatchEvent(new CustomEvent("bulbam:chat-changed", { detail: { chat } }));
   if (focusHeading) elements.conversationTitle.focus();
   await loadMessages({ quiet: false });
+}
+
+function initialMessagePageSize() {
+  return isSlowNetwork() ? 25 : 40;
+}
+
+function mergeMessageLists(existingList, incomingList) {
+  const byId = new Map();
+  for (const item of existingList) {
+    if (item?.messageId && !item.localState) byId.set(item.messageId, item);
+  }
+  for (const item of incomingList) {
+    if (item?.messageId) byId.set(item.messageId, item);
+  }
+  return [...byId.values()].sort((left, right) => left.createdAt - right.createdAt);
 }
 
 async function loadMessages({ quiet = false } = {}) {
@@ -478,13 +501,24 @@ async function loadMessages({ quiet = false } = {}) {
     elements.messageList.setAttribute("aria-busy", "true");
   }
   try {
-    const result = await api(`/api/v1/chats/${conversationId}/messages`);
+    const pageSize = initialMessagePageSize();
+    const result = await api(`/api/v1/chats/${conversationId}/messages?limit=${pageSize}`);
     if (!selectedChat || selectedChat.conversationId !== conversationId || requestId !== messagesLoadRequestId) return;
     const serverMessages = result.messages ?? [];
-    messagesCacheByChat.set(conversationId, serverMessages);
+    const previouslyLoaded = messages.filter((message) => !message.localState);
+    const keepOlder = quiet && previouslyLoaded.length > serverMessages.length;
+    const mergedServer = keepOlder
+      ? mergeMessageLists(previouslyLoaded, serverMessages)
+      : [...serverMessages];
+    const nextHasOlder = keepOlder
+      ? Boolean(hasOlderByChat.get(conversationId))
+      : Boolean(result.hasMore);
+    hasOlderMessages = nextHasOlder;
+    hasOlderByChat.set(conversationId, nextHasOlder);
+    messagesCacheByChat.set(conversationId, mergedServer);
     logTraceEvent('Сервер','история чата загружена','',{messages:serverMessages.length});
     const pending = messages.filter((message) => message.localState);
-    messages = [...serverMessages];
+    messages = [...mergedServer];
     for (const local of pending) {
       if (!messages.some((message) => message.clientMessageId === local.clientMessageId)) {
         messages.push(local);
@@ -500,6 +534,49 @@ async function loadMessages({ quiet = false } = {}) {
     messagesLoadError = error.message;
     renderMessages({ preserveVoicePlayback: true });
     if (!quiet) announce(`Не удалось загрузить сообщения: ${error.message}`);
+  }
+}
+
+async function loadOlderMessages() {
+  if (!account || !selectedChat || loadingOlderMessages || !hasOlderMessages) return;
+  const conversationId = selectedChat.conversationId;
+  const oldest = messages.find((message) => message?.messageId && !message.localState && Number.isFinite(message.createdAt));
+  if (!oldest) {
+    hasOlderMessages = false;
+    hasOlderByChat.set(conversationId, false);
+    renderMessages({ preserveVoicePlayback: true });
+    return;
+  }
+  loadingOlderMessages = true;
+  renderMessages({ preserveVoicePlayback: true });
+  const list = elements.messageList;
+  const previousHeight = list.scrollHeight;
+  const previousTop = list.scrollTop;
+  try {
+    const pageSize = isSlowNetwork() ? 25 : 40;
+    const query = `limit=${pageSize}&beforeCreatedAt=${encodeURIComponent(String(oldest.createdAt))}&beforeMessageId=${encodeURIComponent(oldest.messageId)}`;
+    const result = await api(`/api/v1/chats/${conversationId}/messages?${query}`);
+    if (!selectedChat || selectedChat.conversationId !== conversationId) return;
+    const olderMessages = result.messages ?? [];
+    const nextHasOlder = Boolean(result.hasMore) && olderMessages.length > 0;
+    hasOlderMessages = nextHasOlder;
+    hasOlderByChat.set(conversationId, nextHasOlder);
+    const pending = messages.filter((message) => message.localState);
+    const mergedServer = mergeMessageLists(olderMessages, messages);
+    messagesCacheByChat.set(conversationId, mergedServer);
+    messages = [...mergedServer, ...pending];
+    loadingOlderMessages = false;
+    renderMessages({ preserveVoicePlayback: true, scrollToBottom: false });
+    const heightDelta = list.scrollHeight - previousHeight;
+    if (heightDelta > 0) list.scrollTop = previousTop + heightDelta;
+    if (olderMessages.length > 0) {
+      announce(translateText("Загружено предыдущих сообщений: {{0}}.", olderMessages.length));
+    }
+  } catch (error) {
+    if (!selectedChat || selectedChat.conversationId !== conversationId) return;
+    loadingOlderMessages = false;
+    renderMessages({ preserveVoicePlayback: true });
+    announce(translateText("Не удалось загрузить предыдущие сообщения: {{0}}", error.message));
   }
 }
 
@@ -630,6 +707,22 @@ function renderMessages({ preserveVoicePlayback = false, scrollToBottom = false 
   }
 
   messages.sort((left, right) => left.createdAt - right.createdAt);
+
+  if (hasOlderMessages) {
+    const olderRow = document.createElement("li");
+    olderRow.className = "message-history-more";
+    const olderButton = document.createElement("button");
+    olderButton.type = "button";
+    olderButton.className = "secondary";
+    olderButton.dataset.action = "load-older-messages";
+    olderButton.disabled = loadingOlderMessages;
+    olderButton.textContent = translateText(
+      loadingOlderMessages ? "Загрузка старых сообщений…" : "Загрузить предыдущие сообщения"
+    );
+    olderButton.addEventListener("click", () => void loadOlderMessages());
+    olderRow.append(olderButton);
+    list.append(olderRow);
+  }
 
   if (readingMode === "table") {
     renderMessagesAsTable(list, locale);
