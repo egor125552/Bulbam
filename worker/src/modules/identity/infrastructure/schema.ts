@@ -162,6 +162,12 @@ const migrations = [
         deleted_at INTEGER NOT NULL
       )`
     ]
+  },
+  {
+    version: 8,
+    statements: [
+      "ALTER TABLE accounts ADD COLUMN profile_public INTEGER NOT NULL DEFAULT 0"
+    ]
   }
 ] as const;
 

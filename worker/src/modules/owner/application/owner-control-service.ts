@@ -1,23 +1,36 @@
-import { sha256Hex } from "../../../core/crypto";
-import { ApiError, forbidden } from "../../../core/errors";
+import { hashPassword, sha256Hex } from "../../../core/crypto";
+import { ApiError, conflict, forbidden } from "../../../core/errors";
 import type { AuthenticatedSession } from "../../identity/domain/models";
+import { normalizeUsername, validateDisplayName } from "../../identity/domain/validation";
 import type { IdentityService } from "../../identity/application/identity-service";
 import type { MessagingService } from "../../messaging/application/messaging-service";
 import type { D1PushRepository } from "../../notifications/infrastructure/d1-push-repository";
 import type { PresenceService } from "../../presence/presence-service";
 import type { DurableObjectRealtime } from "../../realtime/public";
 import type {
+  OwnerBulkActionKind,
+  OwnerBulkActionResult,
+  OwnerBulkLoginLinkItem,
+  OwnerCreateAccountResult,
   OwnerDeleteAccountResult,
   OwnerLoginLinkResult,
   OwnerManagedUser,
-  OwnerRestoreSessionResult
+  OwnerRestoreSessionResult,
+  OwnerSetProfileVisibilityResult
 } from "../domain/models";
 import type { OwnerRepository } from "../ports/owner-repository";
 
 const RESTORED_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const ONE_TIME_LOGIN_TTL_MS = 10 * 60 * 1000;
 const MAX_REASON_LENGTH = 240;
+const MAX_BULK_USERS = 50;
 const UUID_RE = /^[0-9a-f-]{36}$/i;
+const PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+function generateRandomPassword(length = 16): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  return Array.from(bytes, (b) => PASSWORD_ALPHABET[b % PASSWORD_ALPHABET.length]).join("");
+}
 
 function assertOwner(auth: AuthenticatedSession): void {
   if (auth.account.role !== "owner") {
@@ -70,6 +83,214 @@ export class OwnerControlService {
         canRestoreSession: record.restorableSessionsCount > 0 || record.activeSessionsCount > 0
       };
     });
+  }
+
+  async createAccount(
+    auth: AuthenticatedSession,
+    input: { username: string; displayName?: string },
+    origin: string
+  ): Promise<OwnerCreateAccountResult> {
+    assertOwner(auth);
+    const username = normalizeUsername(input.username);
+    const rawDisplay = typeof input.displayName === "string" && input.displayName.trim()
+      ? input.displayName
+      : username;
+    const displayName = validateDisplayName(rawDisplay);
+
+    const generatedPassword = generateRandomPassword(16);
+    const passwordHash = await hashPassword(generatedPassword);
+    const now = Date.now();
+    const userId = crypto.randomUUID();
+
+    const created = await this.repository.createAccountDirectly({
+      userId,
+      username,
+      displayName,
+      passwordHash,
+      now
+    });
+
+    if (created.status === "username_taken") {
+      conflict("username_taken", "Этот username уже занят.");
+    }
+
+    const rawToken = generateOneTimeLoginToken();
+    const tokenHash = await sha256Hex(rawToken);
+    const expiresAt = now + ONE_TIME_LOGIN_TTL_MS;
+    await this.repository.createOneTimeLoginToken({
+      tokenHash,
+      userId: created.account.userId,
+      createdByUserId: auth.account.userId,
+      now,
+      expiresAt
+    });
+
+    this.notifyOwnerRefresh(auth.account.userId);
+    const base = origin.replace(/\/$/, "");
+    return {
+      account: {
+        userId: created.account.userId,
+        username: created.account.username,
+        displayName: created.account.displayName,
+        role: created.account.role,
+        createdAt: created.account.createdAt,
+        profilePublic: false
+      },
+      generatedPassword,
+      loginUrl: `${base}/?loginToken=${encodeURIComponent(rawToken)}`,
+      expiresAt
+    };
+  }
+
+  async setProfileVisibility(
+    auth: AuthenticatedSession,
+    rawTargetUserId: string,
+    profilePublic: boolean
+  ): Promise<OwnerSetProfileVisibilityResult> {
+    assertOwner(auth);
+    const targetUserId = validateUserId(rawTargetUserId);
+    const target = await this.repository.findAccountById(targetUserId);
+    if (!target) {
+      throw new ApiError(404, "account_not_found", "Пользователь не найден.");
+    }
+
+    // Silent update: target user receives NO notification, push, or message.
+    await this.repository.setProfilePublic(targetUserId, profilePublic);
+    this.notifyOwnerRefresh(auth.account.userId);
+
+    return {
+      userId: target.userId,
+      username: target.username,
+      profilePublic
+    };
+  }
+
+  async bulkAction(
+    auth: AuthenticatedSession,
+    input: {
+      userIds: string[];
+      action: OwnerBulkActionKind;
+      profilePublic?: boolean;
+    },
+    origin: string
+  ): Promise<OwnerBulkActionResult> {
+    assertOwner(auth);
+    if (!Array.isArray(input.userIds) || input.userIds.length === 0) {
+      throw new ApiError(400, "empty_selection", "Выберите хотя бы одного участника.");
+    }
+    const uniqueIds = [...new Set(input.userIds)].slice(0, MAX_BULK_USERS).map(validateUserId);
+
+    let processedCount = 0;
+    let skippedCount = 0;
+
+    if (input.action === "revoke_sessions") {
+      let revokedSessionsCount = 0;
+      const notifiedUsers: string[] = [];
+      const now = Date.now();
+      for (const targetUserId of uniqueIds) {
+        if (targetUserId === auth.account.userId) {
+          skippedCount++;
+          continue;
+        }
+        const target = await this.repository.findAccountById(targetUserId);
+        if (!target || target.role === "owner") {
+          skippedCount++;
+          continue;
+        }
+        const count = await this.repository.revokeAllSessionsForUser(targetUserId, now);
+        await Promise.all([
+          this.pushRepository.removeAllForUser(targetUserId),
+          this.presence.removeSessionsForUser(targetUserId)
+        ]);
+        revokedSessionsCount += count;
+        notifiedUsers.push(targetUserId);
+        processedCount++;
+      }
+
+      const jobs: Promise<unknown>[] = [
+        this.realtime.publishToUsers([auth.account.userId], { type: "owner.users.updated" })
+      ];
+      if (notifiedUsers.length) {
+        jobs.push(this.realtime.publishToUsers(notifiedUsers, { type: "session.revoked" }));
+      }
+      const notify = Promise.all(jobs).catch((error) => console.warn("[OwnerControl] bulk revoke notify failed", error));
+      if (this.defer) this.defer(notify);
+      else await notify;
+
+      return {
+        action: "revoke_sessions",
+        processedCount,
+        skippedCount,
+        revokedSessionsCount
+      };
+    }
+
+    if (input.action === "login_links") {
+      const links: OwnerBulkLoginLinkItem[] = [];
+      const now = Date.now();
+      const expiresAt = now + ONE_TIME_LOGIN_TTL_MS;
+      const base = origin.replace(/\/$/, "");
+      for (const targetUserId of uniqueIds) {
+        if (targetUserId === auth.account.userId) {
+          skippedCount++;
+          continue;
+        }
+        const target = await this.repository.findAccountById(targetUserId);
+        if (!target || target.role === "owner") {
+          skippedCount++;
+          continue;
+        }
+        const rawToken = generateOneTimeLoginToken();
+        const tokenHash = await sha256Hex(rawToken);
+        await this.repository.createOneTimeLoginToken({
+          tokenHash,
+          userId: target.userId,
+          createdByUserId: auth.account.userId,
+          now,
+          expiresAt
+        });
+        links.push({
+          userId: target.userId,
+          username: target.username,
+          displayName: target.displayName,
+          loginUrl: `${base}/?loginToken=${encodeURIComponent(rawToken)}`,
+          expiresAt
+        });
+        processedCount++;
+      }
+
+      return {
+        action: "login_links",
+        processedCount,
+        skippedCount,
+        links
+      };
+    }
+
+    if (input.action === "set_profile_public") {
+      if (typeof input.profilePublic !== "boolean") {
+        throw new ApiError(400, "invalid_profile_visibility", "Укажите статус профиля: открытый или закрытый.");
+      }
+      for (const targetUserId of uniqueIds) {
+        const target = await this.repository.findAccountById(targetUserId);
+        if (!target) {
+          skippedCount++;
+          continue;
+        }
+        // Strictly silent: never notify affected users.
+        await this.repository.setProfilePublic(targetUserId, input.profilePublic);
+        processedCount++;
+      }
+      this.notifyOwnerRefresh(auth.account.userId);
+      return {
+        action: "set_profile_public",
+        processedCount,
+        skippedCount,
+        profilePublic: input.profilePublic
+      };
+    }
+
+    throw new ApiError(400, "invalid_bulk_action", "Неизвестное групповое действие.");
   }
 
   async restoreUserSession(

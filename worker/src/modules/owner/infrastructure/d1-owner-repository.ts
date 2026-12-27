@@ -1,5 +1,6 @@
 import type { D1Database } from "../../../platform/cloudflare";
 import type { Account, AccountRole } from "../../identity/domain/models";
+import { normalizeDisplayNameForSearch } from "../../identity/domain/validation";
 import { ensureIdentitySchema } from "../../identity/infrastructure/schema";
 import type { OwnerManagedUserRecord } from "../domain/models";
 import type { OwnerRepository } from "../ports/owner-repository";
@@ -27,6 +28,7 @@ export class D1OwnerRepository implements OwnerRepository {
           a.display_name,
           a.role,
           a.created_at,
+          a.profile_public,
           (
             SELECT COUNT(*)
             FROM sessions s
@@ -65,6 +67,7 @@ export class D1OwnerRepository implements OwnerRepository {
       displayName: String(row.display_name),
       role: asRole(row.role),
       createdAt: Number(row.created_at),
+      profilePublic: Number(row.profile_public ?? 0) === 1,
       activeSessionsCount: Number(row.active_sessions_count ?? 0),
       restorableSessionsCount: Number(row.restorable_sessions_count ?? 0),
       lastSessionAt: row.last_session_at === null ? null : Number(row.last_session_at),
@@ -76,7 +79,7 @@ export class D1OwnerRepository implements OwnerRepository {
     await this.initialize();
     const row = await this.db
       .prepare(`
-        SELECT user_id, username, display_name, role, created_at
+        SELECT user_id, username, display_name, role, created_at, profile_public
         FROM accounts
         WHERE user_id = ? AND disabled_at IS NULL
         LIMIT 1
@@ -89,8 +92,66 @@ export class D1OwnerRepository implements OwnerRepository {
       username: String(row.username),
       displayName: String(row.display_name),
       role: asRole(row.role),
-      createdAt: Number(row.created_at)
+      createdAt: Number(row.created_at),
+      profilePublic: Number(row.profile_public ?? 0) === 1
     };
+  }
+
+  async createAccountDirectly(input: {
+    userId: string;
+    username: string;
+    displayName: string;
+    passwordHash: string;
+    now: number;
+  }): Promise<{ status: "created"; account: Account } | { status: "username_taken" }> {
+    await this.initialize();
+    const existing = await this.db
+      .prepare("SELECT user_id FROM accounts WHERE username = ? COLLATE NOCASE LIMIT 1")
+      .bind(input.username)
+      .first<Row>();
+    if (existing) return { status: "username_taken" };
+
+    try {
+      await this.db
+        .prepare(`
+          INSERT INTO accounts (
+            user_id, username, display_name, display_name_search, password_hash,
+            role, invite_id, created_at, disabled_at, profile_public
+          ) VALUES (?, ?, ?, ?, ?, 'member', NULL, ?, NULL, 0)
+        `)
+        .bind(
+          input.userId,
+          input.username,
+          input.displayName,
+          normalizeDisplayNameForSearch(input.displayName),
+          input.passwordHash,
+          input.now
+        )
+        .run();
+    } catch {
+      return { status: "username_taken" };
+    }
+
+    return {
+      status: "created",
+      account: {
+        userId: input.userId,
+        username: input.username,
+        displayName: input.displayName,
+        role: "member",
+        createdAt: input.now,
+        profilePublic: false
+      }
+    };
+  }
+
+  async setProfilePublic(userId: string, profilePublic: boolean): Promise<boolean> {
+    await this.initialize();
+    const result = await this.db
+      .prepare("UPDATE accounts SET profile_public = ? WHERE user_id = ? AND disabled_at IS NULL")
+      .bind(profilePublic ? 1 : 0, userId)
+      .run();
+    return (result.meta?.changes ?? 0) === 1;
   }
 
   async restoreLatestSession(

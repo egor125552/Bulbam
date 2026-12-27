@@ -101,6 +101,10 @@ export function setupMessenger() {
   elements.newChatButton.addEventListener("click", toggleSearchPanel);
   setupGroupEditor();
   setupMessageActions();
+  window.addEventListener("bulbam:open-direct-user", (event) => {
+    const user = event.detail;
+    if (user?.userId) void openDirectChat(user);
+  });
   elements.userSearchInput.addEventListener("input", scheduleUserSearch);
   elements.userSearchInput.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeSearchPanel();
@@ -591,6 +595,8 @@ function renderConversation() {
     elements.conversationEmpty.hidden = false;
     const groupInfo=document.querySelector('#group-info-open');
     if(groupInfo)groupInfo.hidden=true;
+    const peerProfileBtn=document.querySelector('#share-peer-profile-link');
+    if(peerProfileBtn){peerProfileBtn.hidden=true;delete peerProfileBtn.dataset.peerUsername;}
     elements.messageForm.hidden = true;
     delete elements.messageForm.dataset.conversationId;
     delete elements.messageForm.dataset.chatKind;
@@ -607,6 +613,13 @@ function renderConversation() {
     : `@${chat.peer.username} · ${presenceLabel(chat.peer.userId)}`;
   const groupInfo=document.querySelector('#group-info-open');
   if(groupInfo)groupInfo.hidden=chat.kind!=='group';
+  const peerProfileBtn=document.querySelector('#share-peer-profile-link');
+  if(peerProfileBtn){
+    const hasPeer=chat.kind!=='group' && Boolean(chat.peer?.username);
+    peerProfileBtn.hidden=!hasPeer;
+    if(hasPeer)peerProfileBtn.dataset.peerUsername=chat.peer.username;
+    else delete peerProfileBtn.dataset.peerUsername;
+  }
   elements.callStartButton.hidden=false;
   const callLabel = translateText(chat.kind==='group' ? 'Позвонить в группу' : 'Позвонить');
   elements.callStartButton.setAttribute('aria-label', callLabel);

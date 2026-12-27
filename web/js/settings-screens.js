@@ -1,8 +1,10 @@
 import { logDiagnostic } from "./diagnostics-log.js";
 import { translateText } from "./i18n.js";
 import { getCallSettings, updateCallSettings } from "./call-settings.js";
+import { getCurrentAccount } from "./ui.js";
 
 const CATEGORIES = [
+  { id: "owner", title: "Панель владельца", sections: ["owner-control-title"] },
   { id: "general", title: "Основные", sections: ["appearance-title", "account-title", "presence-settings-title"] },
   { id: "security", title: "Безопасность", sections: ["account-security-title", "passkeys-settings-title", "admin-recovery-queue-title"] },
   { id: "notifications", title: "Уведомления", sections: ["notifications-title"] },
@@ -157,6 +159,11 @@ export function setupSettingsScreens() {
     queueMicrotask(showCategoryFocus);
   });
 
+  document.querySelector("#owner-panel-button")?.addEventListener("click", () => {
+    if (getCurrentAccount()?.role !== "owner") return;
+    openSettingsScreen("owner");
+  });
+
   window.addEventListener("bulbam:account-changed", updateSettingsCategories);
   window.addEventListener("bulbam:language-changed", updateLanguage);
 
@@ -216,9 +223,29 @@ function setupCallStabilityControls() {
 }
 
 function updateSettingsCategories() {
+  const isOwner = getCurrentAccount()?.role === "owner";
+  const ownerScreen = screenNodes.get("owner");
+  const invitesScreen = screenNodes.get("invites");
+  const securityScreen = screenNodes.get("security");
+  const ownerBtn = categoryButtons.get("owner");
+  const headerOwnerBtn = document.querySelector("#owner-panel-button");
   const invite = document.querySelector("#invite-card");
-  const button = categoryButtons.get("invites");
-  if (button) button.hidden = !invite || invite.hidden;
+  const recovery = document.querySelector("#admin-recovery-queue");
+
+  if (ownerBtn) ownerBtn.hidden = !isOwner;
+  if (headerOwnerBtn) headerOwnerBtn.hidden = !isOwner;
+
+  // Переносим настройки владельца (приглашения и запросы восстановления) в отдельную Панель владельца
+  if (isOwner && ownerScreen) {
+    if (invite && invite.parentElement !== ownerScreen) ownerScreen.append(invite);
+    if (recovery && recovery.parentElement !== ownerScreen) ownerScreen.append(recovery);
+  } else {
+    if (invite && invitesScreen && invite.parentElement !== invitesScreen) invitesScreen.append(invite);
+    if (recovery && securityScreen && recovery.parentElement !== securityScreen) securityScreen.append(recovery);
+  }
+
+  const invitesButton = categoryButtons.get("invites");
+  if (invitesButton) invitesButton.hidden = isOwner || !invite || invite.hidden;
 }
 
 function updateLanguage() {

@@ -2127,3 +2127,90 @@ html[data-message-view="compact"] .message-forwarded-badge {
 #group-call-picker-list .group-user-choice[aria-pressed="true"] .group-call-picker-badge {
   color: var(--accent, #6d4aff);
 }
+
+.owner-control-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.owner-create-box {
+  margin: 0.85rem 0;
+  padding: 0.85rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: grid;
+  gap: 0.65rem;
+}
+
+.owner-create-box h4 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.owner-bulk-bar {
+  margin: 0.85rem 0;
+  padding: 0.75rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--accent, #6d4aff);
+  background: color-mix(in srgb, var(--accent, #6d4aff) 8%, var(--surface, #ffffff));
+  display: grid;
+  gap: 0.6rem;
+}
+
+.owner-bulk-bar p {
+  margin: 0;
+  font-weight: 600;
+}
+
+.owner-bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.owner-select-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.owner-profile-badge {
+  display: inline-block;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.owner-profile-badge.is-public {
+  border-color: var(--accent, #6d4aff);
+  color: var(--accent, #6d4aff);
+}
+
+.owner-profile-badge.is-private {
+  color: var(--muted);
+}
+
+.account-profile-link-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.75rem 0 0.25rem;
+}
+
+.profile-link-dialog {
+  max-width: min(28rem, calc(100vw - 2rem));
+}
+
+#owner-bulk-links-box textarea {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+}

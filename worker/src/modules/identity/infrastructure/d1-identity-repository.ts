@@ -25,7 +25,7 @@ export class D1IdentityRepository implements IdentityRepository {
     await this.initialize();
     const row = await this.db
       .prepare(`
-        SELECT user_id, username, display_name, password_hash, role, created_at
+        SELECT user_id, username, display_name, password_hash, role, created_at, profile_public
         FROM accounts
         WHERE username = ? COLLATE NOCASE AND disabled_at IS NULL
         LIMIT 1
@@ -33,6 +33,28 @@ export class D1IdentityRepository implements IdentityRepository {
       .bind(username)
       .first<Row>();
     return row ? mapAccountCredentials(row) : null;
+  }
+
+  async findAccountByUsername(username: string): Promise<Account | null> {
+    await this.initialize();
+    const row = await this.db
+      .prepare(`
+        SELECT user_id, username, display_name, role, created_at, profile_public
+        FROM accounts
+        WHERE username = ? COLLATE NOCASE AND disabled_at IS NULL
+        LIMIT 1
+      `)
+      .bind(username)
+      .first<Row>();
+    if (!row) return null;
+    return {
+      userId: String(row.user_id),
+      username: String(row.username),
+      displayName: String(row.display_name),
+      role: asRole(row.role),
+      createdAt: Number(row.created_at),
+      profilePublic: Number(row.profile_public ?? 0) === 1
+    };
   }
 
   async updateDisplayName(userId: string, displayName: string): Promise<boolean> {
@@ -173,7 +195,8 @@ export class D1IdentityRepository implements IdentityRepository {
           username: input.username,
           displayName: input.displayName,
           role,
-          createdAt: input.now
+          createdAt: input.now,
+          profilePublic: false
         }
       };
     } catch (error) {
@@ -241,6 +264,7 @@ export class D1IdentityRepository implements IdentityRepository {
           a.display_name,
           a.role,
           a.created_at AS account_created_at,
+          a.profile_public,
           s.session_id,
           s.device_name,
           s.created_at AS session_created_at,
@@ -265,7 +289,8 @@ export class D1IdentityRepository implements IdentityRepository {
         username: String(row.username),
         displayName: String(row.display_name),
         role: asRole(row.role),
-        createdAt: Number(row.account_created_at)
+        createdAt: Number(row.account_created_at),
+        profilePublic: Number(row.profile_public ?? 0) === 1
       },
       session: {
         sessionId: String(row.session_id),
@@ -489,7 +514,8 @@ function mapAccountCredentials(row: Row): AccountCredentials {
     ...mapPublicAccount(row),
     passwordHash: String(row.password_hash),
     role: asRole(row.role),
-    createdAt: Number(row.created_at)
+    createdAt: Number(row.created_at),
+    profilePublic: Number(row.profile_public ?? 0) === 1
   };
 }
 

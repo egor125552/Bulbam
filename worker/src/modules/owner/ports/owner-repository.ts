@@ -5,6 +5,14 @@ export interface OwnerRepository {
   initialize(): Promise<void>;
   listAccountsWithSessionSummary(now: number): Promise<OwnerManagedUserRecord[]>;
   findAccountById(userId: string): Promise<Account | null>;
+  createAccountDirectly(input: {
+    userId: string;
+    username: string;
+    displayName: string;
+    passwordHash: string;
+    now: number;
+  }): Promise<{ status: "created"; account: Account } | { status: "username_taken" }>;
+  setProfilePublic(userId: string, profilePublic: boolean): Promise<boolean>;
   restoreLatestSession(userId: string, now: number, newExpiresAt: number): Promise<{
     restored: boolean;
     deviceName: string | null;

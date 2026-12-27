@@ -8,6 +8,7 @@ import { setupWelcome } from "./js/welcome.js";
 import { setupRegistrationGuide } from "./js/registration-guide.js";
 import { setupAdminRecovery } from "./js/admin-recovery.js";
 import { setupOwnerControl } from "./js/owner-control.js";
+import { setupProfileLinks } from "./js/profile-links.js";
 import { loadCurrentAccount, setupAuth } from "./js/auth.js";
 import { setupAudioProfiles } from "./js/audio-profiles.js";
 import { setupFinishedCallPanelCleanup } from "./js/call-finished-panel.js";
@@ -40,6 +41,7 @@ export function startApp() {
   setupAuth();
   setupAdminRecovery();
   setupOwnerControl();
+  setupProfileLinks();
   setupWelcome();
   setupRegistrationGuide();
   setupSessions();

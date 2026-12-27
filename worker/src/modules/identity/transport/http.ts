@@ -193,6 +193,28 @@ export async function handleIdentityHttp(
     return json({ ok: true, users });
   }
 
+  const profileMatch = url.pathname.match(/^\/api\/v1\/profiles\/([^/]+)$/);
+  if (profileMatch) {
+    if (request.method !== "GET") return methodNotAllowed(["GET"]);
+    let viewer = null;
+    const token = sessionToken(request);
+    if (token) {
+      try {
+        viewer = await service.authenticate(token);
+      } catch {
+        viewer = null;
+      }
+    }
+    let decoded = "";
+    try {
+      decoded = decodeURIComponent(profileMatch[1]);
+    } catch {
+      throw new ApiError(400, "invalid_username", "Некорректная ссылка на профиль.");
+    }
+    const profile = await service.getProfileByUsername(decoded, viewer);
+    return json({ ok: true, profile });
+  }
+
   if (url.pathname === "/api/v1/sessions") {
     if (request.method !== "GET") return methodNotAllowed(["GET"]);
     const authenticated = await service.authenticate(sessionToken(request));

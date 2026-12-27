@@ -7,8 +7,8 @@ import {
   verifyPassword
 } from "../../../core/crypto";
 import { ApiError, conflict, forbidden, unauthorized } from "../../../core/errors";
-import type { AuthenticatedSession, PublicAccount, Session } from "../domain/models";
-import { validateDisplayName, validateUserSearchQuery } from "../domain/validation";
+import type { AuthenticatedSession, ProfileLookupView, PublicAccount, Session } from "../domain/models";
+import { normalizeUsername, validateDisplayName, validateUserSearchQuery } from "../domain/validation";
 import type { IdentityRepository, SessionRevocationHooks } from "../ports/identity-repository";
 
 const SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -236,6 +236,40 @@ export class IdentityService {
 
   async findPublicAccountById(userId: string): Promise<PublicAccount | null> {
     return this.repository.findPublicAccountById(userId);
+  }
+
+  async getProfileByUsername(
+    rawUsername: string,
+    viewer: AuthenticatedSession | null
+  ): Promise<ProfileLookupView> {
+    const username = normalizeUsername(rawUsername);
+    const account = await this.repository.findAccountByUsername(username);
+    if (!account) {
+      throw new ApiError(404, "profile_not_found", "Профиль не найден.");
+    }
+    const profilePublic = Boolean(account.profilePublic);
+    const isSelf = Boolean(viewer && viewer.account.userId === account.userId);
+    const isOwner = Boolean(viewer && viewer.account.role === "owner");
+
+    if (!profilePublic && !isSelf && !isOwner) {
+      return {
+        username: account.username,
+        profilePublic: false,
+        closed: true,
+        isSelf: false,
+        canMessage: false
+      };
+    }
+
+    return {
+      userId: account.userId,
+      username: account.username,
+      displayName: account.displayName,
+      profilePublic,
+      closed: !profilePublic,
+      isSelf,
+      canMessage: Boolean(viewer && !isSelf)
+    };
   }
 
   async createInvite(authenticated: AuthenticatedSession, expiresInHours?: number) {

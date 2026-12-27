@@ -6,6 +6,7 @@ export interface OwnerManagedUserRecord {
   displayName: string;
   role: AccountRole;
   createdAt: number;
+  profilePublic: boolean;
   activeSessionsCount: number;
   restorableSessionsCount: number;
   lastSessionAt: number | null;
@@ -30,6 +31,45 @@ export interface OwnerRestoreSessionResult {
 export interface OwnerLoginLinkResult {
   loginUrl: string;
   expiresAt: number;
+}
+
+export interface OwnerCreateAccountResult {
+  account: {
+    userId: string;
+    username: string;
+    displayName: string;
+    role: AccountRole;
+    createdAt: number;
+    profilePublic: boolean;
+  };
+  generatedPassword: string;
+  loginUrl: string;
+  expiresAt: number;
+}
+
+export interface OwnerSetProfileVisibilityResult {
+  userId: string;
+  username: string;
+  profilePublic: boolean;
+}
+
+export type OwnerBulkActionKind = "revoke_sessions" | "login_links" | "set_profile_public";
+
+export interface OwnerBulkLoginLinkItem {
+  userId: string;
+  username: string;
+  displayName: string;
+  loginUrl: string;
+  expiresAt: number;
+}
+
+export interface OwnerBulkActionResult {
+  action: OwnerBulkActionKind;
+  processedCount: number;
+  skippedCount: number;
+  revokedSessionsCount?: number;
+  profilePublic?: boolean;
+  links?: OwnerBulkLoginLinkItem[];
 }
 
 export interface OwnerDeleteAccountResult {

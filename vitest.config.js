@@ -9,7 +9,8 @@ const INTEGRATION_TESTS = [
   "test/voice-messages-smoke.test.js",
   "test/voice-publication-lifecycle.test.js",
   "test/voice-upload-public-socket.test.js",
-  "test/worker-integration.test.js"
+  "test/worker-integration.test.js",
+  "test/owner-control.test.js"
 ];
 
 export default defineConfig({

@@ -9,6 +9,17 @@ export interface PublicAccount {
 export interface Account extends PublicAccount {
   role: AccountRole;
   createdAt: number;
+  profilePublic?: boolean;
+}
+
+export interface ProfileLookupView {
+  username: string;
+  profilePublic: boolean;
+  closed: boolean;
+  isSelf: boolean;
+  canMessage: boolean;
+  userId?: string;
+  displayName?: string;
 }
 
 export interface AccountCredentials extends Account {

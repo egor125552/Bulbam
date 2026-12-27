@@ -27,10 +27,55 @@ export async function handleOwnerHttp(
   if (!url.pathname.startsWith("/api/v1/owner/")) return null;
 
   if (url.pathname === "/api/v1/owner/users") {
-    if (request.method !== "GET") return methodNotAllowed(["GET"]);
+    if (request.method === "GET") {
+      const auth = await identity.authenticate(sessionToken(request));
+      const users = await ownerControl.listUsers(auth);
+      return json({ ok: true, users });
+    }
+    if (request.method === "POST") {
+      const auth = await identity.authenticate(sessionToken(request));
+      const body = await readJsonObject(request);
+      const result = await ownerControl.createAccount(
+        auth,
+        {
+          username: String(body.username ?? ""),
+          displayName: typeof body.displayName === "string" ? body.displayName : undefined
+        },
+        url.origin
+      );
+      return json({ ok: true, ...result }, { status: 201 });
+    }
+    return methodNotAllowed(["GET", "POST"]);
+  }
+
+  if (url.pathname === "/api/v1/owner/users/bulk-action") {
+    if (request.method !== "POST") return methodNotAllowed(["POST"]);
     const auth = await identity.authenticate(sessionToken(request));
-    const users = await ownerControl.listUsers(auth);
-    return json({ ok: true, users });
+    const body = await readJsonObject(request);
+    const userIds = Array.isArray(body.userIds) ? body.userIds.map((id) => String(id)) : [];
+    const action = String(body.action ?? "") as "revoke_sessions" | "login_links" | "set_profile_public";
+    const result = await ownerControl.bulkAction(
+      auth,
+      {
+        userIds,
+        action,
+        profilePublic: typeof body.profilePublic === "boolean" ? body.profilePublic : undefined
+      },
+      url.origin
+    );
+    return json({ ok: true, ...result });
+  }
+
+  const visibilityMatch = url.pathname.match(/^\/api\/v1\/owner\/users\/([0-9a-f-]{36})\/profile-visibility$/i);
+  if (visibilityMatch) {
+    if (request.method !== "PATCH") return methodNotAllowed(["PATCH"]);
+    const auth = await identity.authenticate(sessionToken(request));
+    const body = await readJsonObject(request);
+    if (typeof body.profilePublic !== "boolean") {
+      throw new ApiError(400, "invalid_profile_visibility", "Укажите статус профиля: открытый или закрытый.");
+    }
+    const result = await ownerControl.setProfileVisibility(auth, visibilityMatch[1], body.profilePublic);
+    return json({ ok: true, ...result });
   }
 
   const restoreMatch = url.pathname.match(/^\/api\/v1\/owner\/users\/([0-9a-f-]{36})\/restore-session$/i);

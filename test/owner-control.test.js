@@ -313,4 +313,218 @@ describe("owner control panel and session resilience", () => {
       messages.some((m) => m.text.includes("Паша") && m.text.includes("@pasha_user") && m.text.includes("исключён"))
     ).toBe(true);
   });
+
+  test("profiles default to closed, owner silently opens/closes them, and public profile lookup respects visibility", async () => {
+    const { owner, pasha, sveta } = await seedUsers();
+
+    // Newly registered accounts default to closed profile
+    const listBefore = await api("/api/v1/owner/users", { cookie: owner.cookie });
+    expect(listBefore.status).toBe(200);
+    const pashaBefore = (await listBefore.json()).users.find((u) => u.userId === pasha.userId);
+    expect(pashaBefore.profilePublic).toBe(false);
+
+    // Stranger (Sveta) and anonymous viewer see closed profile without leaking displayName or userId
+    const closedAnon = await api("/api/v1/profiles/pasha_user");
+    expect(closedAnon.status).toBe(200);
+    const closedAnonProfile = (await closedAnon.json()).profile;
+    expect(closedAnonProfile.closed).toBe(true);
+    expect(closedAnonProfile.profilePublic).toBe(false);
+    expect(closedAnonProfile.displayName).toBeUndefined();
+    expect(closedAnonProfile.userId).toBeUndefined();
+    expect(closedAnonProfile.canMessage).toBe(false);
+
+    const closedStranger = await api("/api/v1/profiles/pasha_user", { cookie: sveta.cookie });
+    expect(closedStranger.status).toBe(200);
+    const closedStrangerProfile = (await closedStranger.json()).profile;
+    expect(closedStrangerProfile.closed).toBe(true);
+    expect(closedStrangerProfile.displayName).toBeUndefined();
+    expect(closedStrangerProfile.canMessage).toBe(false);
+
+    // Self and owner can still inspect the closed profile
+    const selfRes = await api("/api/v1/profiles/pasha_user", { cookie: pasha.cookie });
+    expect(selfRes.status).toBe(200);
+    const selfProfile = (await selfRes.json()).profile;
+    expect(selfProfile.isSelf).toBe(true);
+    expect(selfProfile.displayName).toBe("Паша");
+    expect(selfProfile.profilePublic).toBe(false);
+
+    const ownerViewRes = await api("/api/v1/profiles/pasha_user", { cookie: owner.cookie });
+    expect(ownerViewRes.status).toBe(200);
+    const ownerViewProfile = (await ownerViewRes.json()).profile;
+    expect(ownerViewProfile.displayName).toBe("Паша");
+    expect(ownerViewProfile.canMessage).toBe(true);
+
+    // Non-owner cannot change profile visibility
+    expect(
+      (
+        await api(`/api/v1/owner/users/${pasha.userId}/profile-visibility`, {
+          method: "PATCH",
+          cookie: pasha.cookie,
+          body: { profilePublic: true }
+        })
+      ).status
+    ).toBe(403);
+
+    // Invalid payload rejected
+    expect(
+      (
+        await api(`/api/v1/owner/users/${pasha.userId}/profile-visibility`, {
+          method: "PATCH",
+          cookie: owner.cookie,
+          body: { profilePublic: "yes" }
+        })
+      ).status
+    ).toBe(400);
+
+    // Owner silently opens Pasha's profile
+    const openRes = await api(`/api/v1/owner/users/${pasha.userId}/profile-visibility`, {
+      method: "PATCH",
+      cookie: owner.cookie,
+      body: { profilePublic: true }
+    });
+    expect(openRes.status).toBe(200);
+    expect((await openRes.json()).profilePublic).toBe(true);
+
+    // Stranger can now view and message Pasha
+    const openStranger = await api("/api/v1/profiles/pasha_user", { cookie: sveta.cookie });
+    expect(openStranger.status).toBe(200);
+    const openStrangerProfile = (await openStranger.json()).profile;
+    expect(openStrangerProfile.closed).toBe(false);
+    expect(openStrangerProfile.profilePublic).toBe(true);
+    expect(openStrangerProfile.displayName).toBe("Паша");
+    expect(openStrangerProfile.userId).toBe(pasha.userId);
+    expect(openStrangerProfile.canMessage).toBe(true);
+
+    // Owner silently closes Pasha's profile again
+    const closeRes = await api(`/api/v1/owner/users/${pasha.userId}/profile-visibility`, {
+      method: "PATCH",
+      cookie: owner.cookie,
+      body: { profilePublic: false }
+    });
+    expect(closeRes.status).toBe(200);
+    expect((await closeRes.json()).profilePublic).toBe(false);
+
+    const closedAgain = await api("/api/v1/profiles/pasha_user", { cookie: sveta.cookie });
+    expect((await closedAgain.json()).profile.closed).toBe(true);
+  });
+
+  test("owner can quick-create an account with random password and instant one-time login link", async () => {
+    const { owner, pasha } = await seedUsers();
+
+    // Non-owner cannot create accounts directly
+    expect(
+      (
+        await api("/api/v1/owner/users", {
+          method: "POST",
+          cookie: pasha.cookie,
+          body: { username: "new_friend" }
+        })
+      ).status
+    ).toBe(403);
+
+    // Owner creates account with only username (displayName defaults to username)
+    const createRes = await api("/api/v1/owner/users", {
+      method: "POST",
+      cookie: owner.cookie,
+      body: { username: "quick_friend" }
+    });
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json();
+    expect(created.account.username).toBe("quick_friend");
+    expect(created.account.displayName).toBe("quick_friend");
+    expect(created.account.profilePublic).toBe(false);
+    expect(created.generatedPassword).toMatch(/^[A-Za-z0-9]{16}$/);
+    expect(created.loginUrl).toContain("loginToken=ol_");
+
+    // Duplicate username returns 409
+    expect(
+      (
+        await api("/api/v1/owner/users", {
+          method: "POST",
+          cookie: owner.cookie,
+          body: { username: "quick_friend", displayName: "Друг" }
+        })
+      ).status
+    ).toBe(409);
+
+    // Generated random password works for normal login
+    const pwdLogin = await api("/api/v1/auth/login", {
+      method: "POST",
+      body: { username: "quick_friend", password: created.generatedPassword }
+    });
+    expect(pwdLogin.status).toBe(200);
+
+    // One-time login link works as well
+    const token = new URL(created.loginUrl).searchParams.get("loginToken");
+    const tokenLogin = await api("/api/v1/auth/owner-login-token", {
+      method: "POST",
+      body: { token, deviceName: "Quick Device" }
+    });
+    expect(tokenLogin.status).toBe(200);
+    expect((await tokenLogin.json()).account.username).toBe("quick_friend");
+  });
+
+  test("owner can run bulk actions for selected members: revoke sessions, one-time login links, and silent profile visibility", async () => {
+    const { owner, pasha, sveta } = await seedUsers();
+
+    // Non-owner rejected
+    expect(
+      (
+        await api("/api/v1/owner/users/bulk-action", {
+          method: "POST",
+          cookie: pasha.cookie,
+          body: { action: "revoke_sessions", userIds: [sveta.userId] }
+        })
+      ).status
+    ).toBe(403);
+
+    // Bulk open profiles
+    const openBulk = await api("/api/v1/owner/users/bulk-action", {
+      method: "POST",
+      cookie: owner.cookie,
+      body: { action: "set_profile_public", userIds: [pasha.userId, sveta.userId], profilePublic: true }
+    });
+    expect(openBulk.status).toBe(200);
+    const openData = await openBulk.json();
+    expect(openData.processedCount).toBe(2);
+    expect((await (await api("/api/v1/profiles/pasha_user")).json()).profile.profilePublic).toBe(true);
+    expect((await (await api("/api/v1/profiles/sveta_user")).json()).profile.profilePublic).toBe(true);
+
+    // Bulk close profiles
+    const closeBulk = await api("/api/v1/owner/users/bulk-action", {
+      method: "POST",
+      cookie: owner.cookie,
+      body: { action: "set_profile_public", userIds: [pasha.userId, sveta.userId], profilePublic: false }
+    });
+    expect(closeBulk.status).toBe(200);
+    expect((await (await api("/api/v1/profiles/pasha_user")).json()).profile.closed).toBe(true);
+
+    // Bulk one-time login links
+    const linksBulk = await api("/api/v1/owner/users/bulk-action", {
+      method: "POST",
+      cookie: owner.cookie,
+      body: { action: "login_links", userIds: [pasha.userId, sveta.userId, owner.userId] }
+    });
+    expect(linksBulk.status).toBe(200);
+    const linksData = await linksBulk.json();
+    // Owner self is skipped for login links; both members receive valid links
+    expect(linksData.links).toHaveLength(2);
+    expect(linksData.skippedCount).toBe(1);
+    for (const item of linksData.links) {
+      expect(item.loginUrl).toContain("loginToken=ol_");
+    }
+
+    // Bulk revoke sessions
+    const revokeBulk = await api("/api/v1/owner/users/bulk-action", {
+      method: "POST",
+      cookie: owner.cookie,
+      body: { action: "revoke_sessions", userIds: [pasha.userId, sveta.userId] }
+    });
+    expect(revokeBulk.status).toBe(200);
+    const revokeData = await revokeBulk.json();
+    expect(revokeData.processedCount).toBe(2);
+    expect(revokeData.revokedSessionsCount).toBeGreaterThanOrEqual(2);
+    expect((await api("/api/v1/auth/me", { cookie: pasha.cookie })).status).toBe(401);
+    expect((await api("/api/v1/auth/me", { cookie: sveta.cookie })).status).toBe(401);
+  });
 });
