@@ -183,7 +183,7 @@ function buildStepVisualElement(visual) {
   for (let i = 0; i < 7; i += 1) wave.append(document.createElement("span"));
   card.append(
     wave,
-    el("div", "guide-mini-caption", "Групповые звонки · Редактирование и ссылки · Голосовые 48 кГц · Face ID")
+    el("div", "guide-mini-caption", "Групповые звонки · Голосовые 48 кГц · Запикивание мата · Face ID")
   );
   return card;
 }
