@@ -1,3 +1,4 @@
+import { censorEnabled, makeCensoredStream, censorSession } from "./profanity-censor.js";
 import { renderVoiceRecorderVisual, renderVoiceDeliveryVisual } from "./voice-recorder-visual.js";
 import { rawVoiceConstraints, keepVoiceRaw } from "./voice-raw-capture.js";
 import { logDiagnostic, logTraceEvent, diagnosticErrorName } from "./diagnostics-log.js";
@@ -187,6 +188,23 @@ async function startRecording(trigger) {
       return;
     }
 
+    if (censorEnabled("voice")) {
+      try {
+        announce("Подготовка локальной цензуры голоса.");
+        stream = await makeCensoredStream(stream, {active:false,onFailure:reason=>{
+          if(reason==="late") { announce("Цензура может пропустить слово."); return; }
+          announce("Ошибка цензуры. Запись прервана.");
+          void interruptRecording("Ошибка локальной цензуры.");
+        }});
+      } catch {
+        stream?.getTracks().forEach(track=>track.stop());
+        stream=null;
+        announce("Цензура недоступна. Запись не началась.");
+        await playVoiceCue("error");
+        return;
+      }
+    }
+
     if (!canFinishStarting(expectedAccountId, expectedConversationId, trigger, stream)) {
       stream.getTracks().forEach((track) => track.stop());
       stream = null;
@@ -276,6 +294,7 @@ async function startRecording(trigger) {
     current = state;
     try {
       recorder.start(1000);
+      censorSession(state.stream)?.begin();
       logDiagnostic("Голосовые", "кодировщик запущен");
     } catch (error) {
       if (current === state) current = null;
@@ -312,7 +331,7 @@ async function startRecording(trigger) {
 function canFinishStarting(expectedAccountId, expectedConversationId, trigger, stream) {
   const account = getCurrentAccount();
   const chat = getSelectedChat();
-  const hasLiveTrack = stream?.getAudioTracks?.().some((track) => track.readyState !== "ended") === true;
+  const hasLiveTrack = stream?.getAudioTracks?.().some((track) => track.readyState !== "ended") === true && !censorSession(stream)?.failed;
   if (!account || account.userId !== expectedAccountId) return false;
   if (!chat || chat.conversationId !== expectedConversationId) return false;
   if (isCallActive() || !hasLiveTrack) return false;
@@ -362,18 +381,25 @@ function retainRecordFocus() {
   }
 }
 
-function togglePauseRecording() {
+async function togglePauseRecording() {
   const state = current;
-  if (!state || state.finishing || state.trigger !== "button") return;
+  if (!state || state.finishing || state.censorPausePending || state.trigger !== "button") return;
   if (typeof state.recorder.pause !== "function" || typeof state.recorder.resume !== "function") return;
   try {
     if (state.clock.paused) {
       state.recorder.resume();
+      censorSession(state.stream)?.begin();
       state.clock.resume();
       announce("Запись голосового продолжена.");
     } else {
+      const censor=censorSession(state.stream);
+      if(censor){
+        state.censorPausePending=true;
+        state.clock.pause();
+        try{await censor.flush();}catch{await interruptRecording("Ошибка завершения локальной цензуры.");return;}finally{state.censorPausePending=false;}
+        if(state.finishing||state.recorder.state!=="recording")return;
+      }else state.clock.pause();
       state.recorder.pause();
-      state.clock.pause();
       announce("Запись голосового на паузе.");
     }
     syncPauseUi();
@@ -407,6 +433,11 @@ async function stopAndSend() {
   setRecordingUi(false);
   showVoiceDelivery("Подготавливаю отправку голосового…");
   announce("Запись остановлена. Подготавливаю отправку голосового.");
+  const censor=censorSession(state.stream);
+  if(censor && state.recorder.state==="recording"){
+    if(!state.clock.paused)state.clock.pause();
+    try{await censor.flush();}catch{state.stopMode="interrupted";state.draft.interruptionReason="Ошибка завершения локальной цензуры.";}
+  }
   if (state.recorder.state !== "inactive") state.recorder.stop();
 }
 

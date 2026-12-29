@@ -10,6 +10,7 @@ const CATEGORIES = [
   { id: "notifications", title: "Уведомления", sections: ["notifications-title"] },
   { id: "voice", title: "Голосовые сообщения", sections: ["voice-settings-title"] },
   { id: "calls", title: "Звонки", sections: ["call-stability-title"] },
+  { id: "profanity", title: "Автоматическое запикивание мата", sections: ["profanity-title"] },
   { id: "devices", title: "Устройства", sections: ["sessions-title"] },
   { id: "invites", title: "Приглашения", sections: ["invite-title"] },
   { id: "accessibility", title: "Специальные возможности", sections: ["accessibility-title"] },

@@ -27,6 +27,7 @@ import { setupSessions } from "./js/sessions.js";
 import { setupAppleVoiceRecordingPreference } from "./js/voice-apple-recording.js";
 import { setupVoicePlayer } from "./js/voice-player.js";
 import { setupVoiceRecorder } from "./js/voice-recorder.js";
+import { setupProfanitySettings } from "./js/profanity-censor.js";
 import { setupVoiceSettings } from "./js/voice-settings.js";
 import { setupVoiceWebKitTimelineFix } from "./js/voice-webkit-timeline.js";
 
@@ -53,6 +54,7 @@ export function startApp() {
   setupPushNotifications();
   setupPresence();
   setupVoiceSettings();
+  setupProfanitySettings();
   setupVoicePlayer();
   setupFileMedia();
   setupFileUploader();

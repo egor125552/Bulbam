@@ -1,3 +1,4 @@
+import { censorEnabled, makeCensoredStream, censorSession, rawCensorTrack } from "./profanity-censor.js";
 import { prepareRingback, startRingback, stopRingback, resetRingbackAudio } from "./call-ringback.js";
 import { prepareCallCues, playCallCue, stopCallCues, resetCallCueAudio } from "./call-cues.js";
 import { startCallTrace, logCallEvent } from "./call-event-log.js";
@@ -3308,8 +3309,8 @@ function applyAudioProfileDuringCall() {
     try {
       const switchResult = await switchCallAudioProfile({
         oldStream, sender,
-        acquire: () => requestCallMicrophone(profile.id),
-        applyExisting: (oldTrack) => applySelectedAudioProfileToTrack(oldTrack, profile.id),
+        acquire: () => acquireFilteredCallMic(profile.id, Boolean(censorSession(oldStream))),
+        applyExisting: (oldTrack) => applySelectedAudioProfileToTrack(rawCensorTrack(oldTrack), profile.id),
         isCurrent: () => epoch === profileSwitchEpoch && currentCall?.callId === callId &&
           peerConnection === pc && localStream === oldStream,
         muted, trace
@@ -3332,7 +3333,7 @@ function applyAudioProfileDuringCall() {
         }
       }
       const result = switchResult.status === "replaced"
-        ? updateAudioProfileStatus(switchResult.track, profile.id)
+        ? updateAudioProfileStatus(rawCensorTrack(switchResult.track), profile.id)
         : switchResult.result;
       if (epoch !== profileSwitchEpoch || currentCall?.callId !== callId) return;
       const allSenders = [...new Set([primarySender, ...groupSenders].filter(Boolean))];
@@ -3917,8 +3918,24 @@ function callPath(suffix = "") {
   return `/api/v1/chats/${encodeURIComponent(currentCall.conversationId)}/calls/${encodeURIComponent(currentCall.callId)}${suffix}`;
 }
 
+async function acquireFilteredCallMic(profileId, enabled){
+  const raw=await requestCallMicrophone(profileId);
+  if(!enabled)return raw;
+  try{
+    const filtered=await makeCensoredStream(raw,{active:!muted,onFailure:reason=>{
+      if(reason==="late")announce("Цензура может пропустить слово.");
+      else announce("Локальная цензура звонка остановилась. Микрофон не передаёт звук.");
+    }});
+    if(muted)censorSession(filtered)?.setMuted(true);
+    return filtered;
+  }catch(error){
+    raw.getTracks().forEach(track=>track.stop());
+    announce("Цензура недоступна. Звонок не начат без неё.");
+    throw error;
+  }
+}
 async function requestMicrophone() {
-  const stream = await requestCallMicrophone();
+  const stream = await acquireFilteredCallMic(undefined, localStream?Boolean(censorSession(localStream)):censorEnabled("call"));
   // Keep the caller muted even if iOS replaces a capture track on recovery.
   if (muted) for (const track of stream.getAudioTracks()) track.enabled = false;
   attachLocalTrackListeners(stream);
@@ -3941,7 +3958,7 @@ async function recoverLocalMicrophoneTrack() {
   const targetCallId = currentCall.callId;
   localTrackRecovering = true;
   try {
-    const freshStream = await requestCallMicrophone();
+    const freshStream = await acquireFilteredCallMic(undefined, localStream?Boolean(censorSession(localStream)):censorEnabled("call"));
     if (currentCall?.callId !== targetCallId) {
       for (const track of freshStream.getTracks()) track.stop();
       return;
@@ -4761,6 +4778,7 @@ function setMuted(nextMuted) {
   if (!muted && !hasLiveTrack) {
     void recoverLocalMicrophoneTrack();
   }
+  censorSession(localStream)?.setMuted(muted);
   for (const track of tracks) track.enabled = !muted;
   const allPcs = [peerConnection, ...[...groupPeers.values()].map((entry) => entry.pc)].filter(Boolean);
   for (const pc of allPcs) {
