@@ -3923,7 +3923,7 @@ async function acquireFilteredCallMic(profileId, enabled){
   if(!enabled)return raw;
   try{
     const filtered=await makeCensoredStream(raw,{active:!muted,onFailure:reason=>{
-      if(reason==="late")announce("Цензура может пропустить слово.");
+      if(reason==="late")announce("Распознавание отстаёт: увеличена задержка звука.");
       else announce("Локальная цензура звонка остановилась. Микрофон не передаёт звук.");
     }});
     if(muted)censorSession(filtered)?.setMuted(true);

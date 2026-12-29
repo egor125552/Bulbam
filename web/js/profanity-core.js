@@ -11,8 +11,22 @@ export function isProfane(value) {
   const word = String(value ?? "").toLowerCase().replace(/ё/g,"е").replace(/^[^а-я]+|[^а-я]+$/gu,"");
   return Boolean(word && !exceptions.has(word) && !/^хулиган/u.test(word) && patterns.some(p => p.test(word)));
 }
-export const CENSOR_DELAY_MS = 2400;
-export function timedSpans(words, sampleRate, padMs=70) {
+// Keep a bounded recognition window ahead of the actual playout head.
+export const CENSOR_DELAY_MS = 4200;
+export const ASR_WINDOW_MS = 2650;
+export const ASR_OVERLAP_MS = 1050;
+export function timedSpans(words, sampleRate, padMs=220, tailMs=140, originFrame=0) {
   return (Array.isArray(words)?words:[]).filter(w => isProfane(w?.word) && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start)
-    .map(w => ({fromFrame:Math.max(0, Math.floor(w.start*sampleRate)-Math.round(padMs*sampleRate/1000)),toFrame:Math.ceil(w.end*sampleRate)+Math.round(padMs*sampleRate/1000)}));
+    .map(w => ({fromFrame:Math.max(0, originFrame+Math.floor(w.start*sampleRate)-Math.round(padMs*sampleRate/1000)),toFrame:originFrame+Math.ceil(w.end*sampleRate)+Math.round(tailMs*sampleRate/1000)}));
+}
+
+
+// A provisional word is deliberately wider at its onset. It is refined using
+// the forced final result before that audio is played whenever possible.
+export function partialSpan(frame, startFrame, sampleRate, followingWords=0) {
+  const lag=Math.min(1500,Math.max(0,followingWords)*420);
+  return {
+    fromFrame:Math.max(0,startFrame-Math.round(sampleRate*.22),Math.floor(frame-sampleRate*(2.15+lag/1000))),
+    toFrame:Math.max(startFrame+1,Math.ceil(frame+sampleRate*.20))
+  };
 }
