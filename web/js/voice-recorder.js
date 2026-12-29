@@ -192,7 +192,7 @@ async function startRecording(trigger) {
       try {
         announce("Подготовка локальной цензуры голоса.");
         stream = await makeCensoredStream(stream, {active:false,onFailure:reason=>{
-          if(reason==="late") { announce("Цензура может пропустить слово."); return; }
+          if(reason==="late") { announce("Распознавание отстаёт: увеличена задержка звука."); return; }
           announce("Ошибка цензуры. Запись прервана.");
           void interruptRecording("Ошибка локальной цензуры.");
         }});

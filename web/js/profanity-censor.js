@@ -1,4 +1,5 @@
-import { CENSOR_DELAY_MS, isProfane, timedSpans } from "./profanity-core.js";
+import { CENSOR_DELAY_MS } from "./profanity-core.js";
+import { createWindowedRecognizer } from "./profanity-windowed.js";
 const KEY="bulbam.profanity.v1";
 let preference={voice:false,call:false}, modelPromise=null, scriptPromise=null;
 export const censorEnabled = kind => preference[kind]===true;
@@ -49,15 +50,13 @@ export function setupProfanitySettings(){
 }
 export async function makeCensoredStream(raw,{active=true,onFailure=()=>{}}={}){
   const AC=globalThis.AudioContext||globalThis.webkitAudioContext;
-  let context,source,worklet,keepalive,recognizer,modelRef,closed=false,failed=false,draining=null;
-  const listeners=[];
+  let context,source,worklet,keepalive,windowed,closed=false,failed=false,draining=null;
   let drainResolve,drainReject,drainTimer,drainId=0;
   const endDrain=(error)=>{if(!drainResolve)return;clearTimeout(drainTimer);const done=error?drainReject:drainResolve;drainResolve=drainReject=null;done(error);};
   const orig=raw.getAudioTracks()[0];
   const cleanup=()=>{
     if(closed)return;closed=true;endDrain(new Error("Поток остановлен"));
-    for(const [event,callback] of listeners)modelRef?.removeEventListener(event,callback);
-    try{recognizer?.remove();}catch{}
+    windowed?.close();
     try{source?.disconnect();worklet?.disconnect();keepalive?.disconnect();if(worklet)worklet.port.onmessage=null;}catch{}
     for(const t of raw.getTracks())t.stop();
     void context?.close().catch(()=>{});
@@ -66,19 +65,13 @@ export async function makeCensoredStream(raw,{active=true,onFailure=()=>{}}={}){
     if(!orig||!AC||!globalThis.AudioWorkletNode)throw Error("Локальная цензура не поддерживается");
     context=new AC({latencyHint:"interactive"});
     await Promise.race([context.resume(),sleep(4000).then(()=>{if(context.state!=="running")throw Error("Звук приостановлен");})]);
-    const [model]=await Promise.race([Promise.all([loadModel(),context.audioWorklet.addModule("/censor/processor.js")]),sleep(60000).then(()=>{throw Error("Цензура не успела загрузиться");})]);
+    const [model]=await Promise.race([Promise.all([loadModel(),context.audioWorklet.addModule("/censor/processor-onset-v2.js")]),sleep(60000).then(()=>{throw Error("Цензура не успела загрузиться");})]);
     if(context.state!=="running")await context.resume();
     if(context.state!=="running")throw Error("Локальный звук не запущен");
     const channels=orig.getSettings?.().channelCount===2?2:1;
     source=context.createMediaStreamSource(raw);
     worklet=new AudioWorkletNode(context,"bulbam-profanity",{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[channels],processorOptions:{delayMs:CENSOR_DELAY_MS}});
     const destination=context.createMediaStreamDestination();destination.channelCount=channels;
-    modelRef=model;
-    recognizer=new model.KaldiRecognizer(16000);recognizer.setWords(true);
-    function on(event,fn){
-      const callback=({detail})=>{if(detail?.recognizerId===recognizer.id)fn(detail);};
-      listeners.push([event,callback]);model.addEventListener(event,callback);
-    }
     let position=0,previous=0;
     function resample(samples){
       const ratio=context.sampleRate/16000, out=[];
@@ -90,41 +83,26 @@ export async function makeCensoredStream(raw,{active=true,onFailure=()=>{}}={}){
       position-=samples.length;previous=samples.at(-1)??0;
       return Float32Array.from(out);
     }
-    let frame=0,ackFrame=0,partial="",lastAt=0,late=false;
-    const pendingFrames=[];
-    const acknowledge=()=>{ackFrame=pendingFrames.shift()??ackFrame;return ackFrame;};
-    const patch=span=>worklet.port.postMessage({type:"span",...span});
+    let late=false;
     const fail=()=>{if(failed||closed)return;failed=true;endDrain(new Error("Ошибка цензуры"));worklet.port.postMessage({type:"fail"});onFailure();};
-    on("partialresult",m=>{
-      if(closed||failed)return;
-      const recognizedFrame=acknowledge();
-      // This engine does not expose partial-word timestamps. Approximate only
-      // the last newly recognized word; the final callback supplies exact spans.
-      const text=String(m?.result?.partial||"");if(!text||text===partial)return;partial=text;
-      const last=text.trim().split(/\s+/).at(-1);
-      if(isProfane(last)&&recognizedFrame-lastAt>context.sampleRate*.15){
-        lastAt=recognizedFrame;patch({fromFrame:Math.max(0,recognizedFrame-context.sampleRate*.88),toFrame:recognizedFrame+context.sampleRate*.06});
-      }
+    windowed=createWindowedRecognizer({
+      model,sampleRate:context.sampleRate,
+      post:m=>worklet.port.postMessage(m),onFailure:fail
     });
-    on("result",m=>{
-      if(closed||failed)return;
-      acknowledge();
-      for(const span of timedSpans(m?.result?.result,context.sampleRate))patch(span);
-      partial="";
-    });
-    on("error",fail);
     worklet.onprocessorerror=fail;
     worklet.port.onmessage=({data:m})=>{
       if(closed||failed)return;
       if(m.type==="drained"&&m.id===drainId){endDrain();return;}
-      if(m.type==="late"){if(!late){late=true;onFailure("late");}return;}
+      if(m.type==="overflow"){fail();return;}
+      if(m.type==="late"||m.type==="unreviewed"){
+        if(!late){late=true;onFailure("late");}
+        return;
+      }
       if(m.type==="pcm"){
-        frame=m.frameEnd;
-        // If decoding cannot keep pace, stop output rather than quietly bypass
-        // the user's requested filter or queue unlimited private audio.
-        if(pendingFrames.length && frame-pendingFrames[0]>context.sampleRate*1.8){fail();return;}
-        pendingFrames.push(frame);
-        try{recognizer.acceptWaveformFloat(resample(m.samples),16000);}catch{fail();}
+        try{
+          const start=m.frameEnd-m.samples.length;
+          windowed.feed(resample(m.samples),start,m.frameEnd);
+        }catch{fail();}
       }
     };
     source.connect(worklet);worklet.connect(destination);

@@ -1,7 +1,7 @@
 import {describe,it,expect} from "vitest";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import {isProfane,timedSpans,CENSOR_DELAY_MS} from "../web/js/profanity-core.js";
+import {isProfane,timedSpans,partialSpan,CENSOR_DELAY_MS} from "../web/js/profanity-core.js";
 
 describe("local profanity censor",()=>{
  it("recognizes Russian forms without censoring common innocent words",()=>{
@@ -9,12 +9,12 @@ describe("local profanity censor",()=>{
   for(const word of ["бляха","хулиган","художник","худой","ребёнок","хулиганский","худи","хороший","лебедь","учебник"])expect(isProfane(word),word).toBe(false);
  });
  it("converts only finite explicit word timings to padded spans",()=>{
-  expect(timedSpans([{word:"привет",start:.1,end:.5},{word:"блять",start:1,end:1.5},{word:"нахуй",start:NaN,end:4}],1000)).toEqual([{fromFrame:930,toFrame:1570}]);
+  expect(timedSpans([{word:"привет",start:.1,end:.5},{word:"блять",start:1,end:1.5},{word:"нахуй",start:NaN,end:4}],1000)).toEqual([{fromFrame:780,toFrame:1640}]);
  });
  it("replaces the requested span with 1000 Hz, preserves other samples and fails closed",()=>{
   let Processor;const messages=[];
   const sampleRate=8000;
-  vm.runInNewContext(readFileSync(new URL("../web/censor/processor.js",import.meta.url),"utf8"),{
+  vm.runInNewContext(readFileSync(new URL("../web/censor/processor-onset-v2.js",import.meta.url),"utf8"),{
    AudioWorkletProcessor:class{constructor(){this.port={postMessage(m){messages.push(m.type==="drained"?m:null);}};}},
    registerProcessor:(_,c)=>Processor=c, sampleRate,Float32Array,Uint8Array,Math,Number
   });
@@ -25,9 +25,11 @@ describe("local profanity censor",()=>{
   const wave=new Float32Array(size).fill(.37);
   expect(step(wave).every(v=>v===0)).toBe(true);
   w.port.onmessage({data:{type:"span",fromFrame:200,toFrame:600}});
+  w.port.onmessage({data:{type:"coverage",throughFrame:100000}});
   for(let i=1;i<delay/size;i++)step(wave);
   const out=step(wave);
   expect(out[100]).toBeCloseTo(.37);
+  expect(out.slice(200,600).every(v=>Math.abs(v-.37)>.1)).toBe(true);
   expect(out[650]).toBeCloseTo(.37);
   expect(out[300]).toBeCloseTo(out[308]);
   expect(Math.max(...out.slice(200,600))).toBeCloseTo(.2);

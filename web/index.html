@@ -10,7 +10,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css?v=05ce28fc0444">
   <link rel="stylesheet" href="/canonical-ui.css?v=8ea7275986ed" data-bulbam-canonical-ui>
-  <link rel="modulepreload" href="/boot.ca63e553a16a.js">
+  <link rel="modulepreload" href="/boot.80144a276147.js">
 </head>
 <body>
   <a class="skip-link" href="#main">К основному содержимому</a>
@@ -848,7 +848,7 @@
             <h3 id="profanity-title">Автоматическое запикивание мата</h3>
             <label class="switch-row"><input id="profanity-voice" type="checkbox" aria-describedby="profanity-help"> Запикивать мои голосовые сообщения</label>
             <label class="switch-row"><input id="profanity-call" type="checkbox" aria-describedby="profanity-help"> Запикивать мой голос в звонках</label>
-            <p id="profanity-help" class="hint">Экспериментальная локальная цензура русской речи: сигнал 1000 Гц, задержка около 2,4 секунды. Не распознаёт все слова. При первом включении загружается модель около 46 МБ. Записи звонков и расшифровки не сохраняются.</p>
+            <p id="profanity-help" class="hint">Экспериментальная локальная цензура русской речи: сигнал 1000 Гц, задержка около 4,2 секунды (при отставании больше). Не распознаёт все слова. При первом включении загружается модель около 46 МБ. Записи звонков и расшифровки не сохраняются.</p>
             <p id="profanity-status" class="hint" role="status" aria-live="polite"></p>
           </section>
 
@@ -1078,7 +1078,7 @@
   <script type="module">
     try {
       try {
-        await import("/boot.ca63e553a16a.js");
+        await import("/boot.80144a276147.js");
       } catch (bundleError) {
         console.warn("[Bulbam] Fingerprinted bundle unavailable, falling back to /boot.js", bundleError);
         await import("/boot.js?fallback=1");
